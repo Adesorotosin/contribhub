@@ -3,6 +3,7 @@ import json
 
 import secrets
 from pathlib import Path
+from urllib.parse import quote
 
 from telegram import (
     Update,
@@ -40,7 +41,6 @@ from database import (
     add_member_to_organization,
     get_member_organizations,
     get_organization_members,
-    get_member_by_id,
 
     create_contribution_scheme,
     get_contribution_schemes,
@@ -62,13 +62,6 @@ get_obligations_due_on,
 get_missed_obligations,
 mark_due_obligations_as_missed,
 get_organization_admins,
-
-    rename_organization,
-    update_invite_code,
-    get_organization_schemes_all,
-    toggle_scheme_active,
-    remove_member_from_organization,
-    delete_organization,
 )
 
 
@@ -82,6 +75,7 @@ get_organization_admins,
     MAIN_MENU,
     JOIN_CODE,
     ORG_NAME,
+    ORG_DESCRIPTION,
     ORGANIZATION_SELECTION,
     ORG_MENU,
 
@@ -91,11 +85,8 @@ get_organization_admins,
     SCHEME_DUE_DAY,
 
     PAYMENT_METHOD,
-    PAYMENT_REFERENCE,
-
-    SETTINGS_MENU,
-    SETTINGS_RENAME
-) = range(15)
+    PAYMENT_REFERENCE
+) = range(14)
 
 
 # ============================================================
@@ -117,31 +108,120 @@ def is_admin(member, organization):
     )
 
 
+async def get_invite_link(context, invite_code):
+    bot = await context.bot.get_me()
+    return f"https://t.me/{bot.username}?start=org_{invite_code}"
+
+
+def get_invite_share_url(invite_link, organization_name):
+    text = f"Join {organization_name} on ContribHub"
+    return (
+        "https://t.me/share/url?url="
+        f"{quote(invite_link, safe='')}"
+        "&text="
+        f"{quote(text, safe='')}"
+    )
+
+
+def get_invite_code_from_start(context):
+    args = getattr(context, "args", None) or []
+    if not args:
+        return None
+
+    payload = args[0].strip()
+    if not payload.startswith("org_"):
+        return None
+
+    code = payload[4:].strip().upper()
+    if not code or len(code) > 64:
+        return None
+
+    return code
+
+
+async def prompt_invite_join(update, context, organization):
+    language = get_user_language(update.effective_user.id)
+    invite_link = await get_invite_link(context, organization["invite_code"])
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                REG_TEXT["invite_join_yes"][language],
+                callback_data=f"orgjoin:{organization['id']}"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                REG_TEXT["invite_join_no"][language],
+                callback_data="orgjoin_cancel"
+            )
+        ]
+    ])
+
+    description = organization["description"] if "description" in organization.keys() else ""
+    description_text = f"\n\n📝 *About:*\n{description}" if description else ""
+
+    await update.effective_message.reply_text(
+        f"{REG_TEXT['invite_join_title'][language]}\n\n"
+        f"{REG_TEXT['invite_join_prompt'][language].format(name=organization['name'])}"
+        f"{description_text}",
+        reply_markup=keyboard,
+        parse_mode="Markdown"
+    )
+
+    return ORG_MENU
+
+
+async def complete_organization_join(update, context, organization):
+    member = get_current_member(update)
+
+    if not member:
+        return ConversationHandler.END
+
+    add_member_to_organization(
+        organization["id"],
+        member["id"]
+    )
+
+    schemes = get_contribution_schemes(organization["id"])
+
+    for scheme in schemes:
+        create_obligations_for_scheme_for_member(
+            scheme["id"],
+            member["id"]
+        )
+
+    context.user_data["organization_id"] = organization["id"]
+    context.user_data.pop("pending_invite_code", None)
+
+    language = get_user_language(update.effective_user.id)
+
+    await update.effective_message.reply_text(
+        tr(update, "joined", name=organization["name"]),
+        reply_markup=ReplyKeyboardRemove(),
+        parse_mode="Markdown"
+    )
+
+    return await show_organization_dashboard(
+        update,
+        context,
+        organization
+    )
+
+
+
 # ============================================================
 # MAIN MENU
 # ============================================================
 
 
-async def show_main_menu(update, context):
-    context.user_data["current_screen"] = ("main_menu", None)
-
+async def show_main_menu(update):
     await update.message.reply_text(
         tr(update, "main_menu_title"),
         reply_markup=localized_main_keyboard(update),
         parse_mode="Markdown"
     )
     return MAIN_MENU
-
-
-async def send_main_menu_to_chat(bot, chat_id, language):
-    """Redraw the main menu for a chat we don't have a fresh `update`
-    for — used when a user switches language via /language."""
-    await bot.send_message(
-        chat_id=chat_id,
-        text=tr_lang(language, "main_menu_title"),
-        reply_markup=main_menu_keyboard(language),
-        parse_mode="Markdown"
-    )
 
 # ============================================================
 # LANGUAGE SUPPORT
@@ -278,6 +358,60 @@ REG_TEXT = {
         "ig": "🔗 *Sonyere otu*\n\nTinye koodu ịkpọ òkù nke otu ahụ.",
         "ha": "🔗 *Shiga ƙungiya*\n\nShigar da lambar gayyatar ƙungiyar.",
     },
+    "invite_link_title": {
+        "en": "🔗 *Organization Invite Link*",
+        "yo": "🔗 *Ìjápọ̀ ìkésí ẹgbẹ*",
+        "ig": "🔗 *Njikọ ịkpọ òkù nke otu*",
+        "ha": "🔗 *Hanyar gayyatar ƙungiya*",
+    },
+    "invite_link_share": {
+        "en": "📤 Share Invite Link",
+        "yo": "📤 Pin ìjápọ̀ ìkésí",
+        "ig": "📤 Kekọrịta njikọ ịkpọ òkù",
+        "ha": "📤 Raba hanyar gayyata",
+    },
+    "invite_link_created": {
+        "en": "Send this link to people you want to join your organization.",
+        "yo": "Fi ìjápọ̀ yii ranṣẹ si awọn eniyan ti o fẹ ki wọn darapọ mọ ẹgbẹ rẹ.",
+        "ig": "Ziga njikọ a nye ndị ị chọrọ ka ha sonyere otu gị.",
+        "ha": "Aika wannan hanyar zuwa mutanen da kake son su shiga ƙungiyarka.",
+    },
+    "invite_join_title": {
+        "en": "🔗 *Organization Invitation*",
+        "yo": "🔗 *Ìkésí sí ẹgbẹ*",
+        "ig": "🔗 *Ọkpụkpọ òkù ịbanye n'otu*",
+        "ha": "🔗 *Gayyatar shiga ƙungiya*",
+    },
+    "invite_join_prompt": {
+        "en": "You've been invited to join *{name}*. Would you like to join?",
+        "yo": "A ti pe ọ lati darapọ mọ *{name}*. Ṣe o fẹ darapọ?",
+        "ig": "A kpọrọ gị ka ị sonyere *{name}*. Ị chọrọ isonye?",
+        "ha": "An gayyace ka ka shiga *{name}*. Kana son shiga?",
+    },
+    "invite_join_yes": {
+        "en": "✅ Join Organization",
+        "yo": "✅ Darapọ mọ ẹgbẹ",
+        "ig": "✅ Sonyere otu",
+        "ha": "✅ Shiga ƙungiya",
+    },
+    "invite_join_no": {
+        "en": "❌ Not Now",
+        "yo": "❌ Kii fun bayi",
+        "ig": "❌ Ọ bụghị ugbu a",
+        "ha": "❌ Ba yanzu ba",
+    },
+    "invite_cancelled": {
+        "en": "No problem. You can join later using the invite link or code.",
+        "yo": "Ko si wahala. O le darapọ mọ nigbamii nipa lilo ìjápọ̀ tabi koodu ìkésí.",
+        "ig": "Ọ dịghị nsogbu. Ị nwere ike isonye ma emechaa site na njikọ ma ọ bụ koodu ịkpọ òkù.",
+        "ha": "Babu matsala. Za ka iya shiga daga baya ta hanyar amfani da hanyar ko lambar gayyata.",
+    },
+    "invite_invalid": {
+        "en": "❌ This organization invite link is invalid or no longer available.",
+        "yo": "❌ Ìjápọ̀ ìkésí ẹgbẹ yii ko tọ tabi ko si mọ.",
+        "ig": "❌ Njikọ ịkpọ òkù a ezighi ezi ma ọ bụ ọ naghịzi arụ ọrụ.",
+        "ha": "❌ Wannan hanyar gayyatar ƙungiya ba daidai ba ce ko kuma ba ta samuwa.",
+    },
     "create_prompt": {
         "en": "➕ *Create an Organization*\n\nEnter the organization name.",
         "yo": "➕ *Ṣẹda ẹgbẹ kan*\n\nTẹ orukọ ẹgbẹ naa sii.",
@@ -289,6 +423,18 @@ REG_TEXT = {
         "yo": "Jọwọ tẹ orukọ ẹgbẹ to wulo sii.",
         "ig": "Biko tinye aha otu ziri ezi.",
         "ha": "Da fatan shigar da ingantaccen sunan ƙungiya.",
+    },
+    "org_description_prompt": {
+        "en": "📝 *Tell people about your organization.*\n\nWrite a short description (up to 500 characters). This will be shown to people before they join.\n\nYou can type `Skip` if you don't want to add one now.",
+        "yo": "📝 *Sọ diẹ nipa ẹgbẹ rẹ.*\n\nKọ apejuwe kukuru (to awọn lẹta 500). A o fi han awọn eniyan ṣaaju ki wọn darapọ.\n\nO le tẹ `Skip` ti o ko ba fẹ fi ọkan kun bayi.",
+        "ig": "📝 *Kọwa ntakịrị gbasara otu gị.*\n\nDee nkọwa dị mkpirikpi (ihe ruru mkpụrụedemede 500). A ga-egosi ya ndị mmadụ tupu ha sonyere.\n\nỊ nwere ike ide `Skip` ma ọ bụrụ na ị chọghị itinye ya ugbu a.",
+        "ha": "📝 *Faɗa mana kaɗan game da ƙungiyarka.*\n\nRubuta taƙaitaccen bayani (har zuwa haruffa 500). Za a nuna shi ga mutane kafin su shiga.\n\nZa ka iya rubuta `Skip` idan ba ka son ƙara shi yanzu.",
+    },
+    "invalid_org_description": {
+        "en": "Please keep the description under 500 characters, or type `Skip`.",
+        "yo": "Jọwọ jẹ ki apejuwe naa kere ju awọn lẹta 500 lọ, tabi tẹ `Skip`.",
+        "ig": "Biko mee ka nkọwa ahụ ghara ịgafe mkpụrụedemede 500, ma ọ bụ dee `Skip`.",
+        "ha": "Da fatan bayanin ya kasance ƙasa da haruffa 500, ko ka rubuta `Skip`.",
     },
     "created": {
         "en": "🎉 *Organization created successfully!*\n\n🏢 {name}\n\n🔑 Invite Code:\n\n`{code}`\n\nShare this code with people you want to join.",
@@ -314,642 +460,6 @@ REG_TEXT = {
         "ig": "🎉 *Ị sonyela n'otu ahụ!*\n\n🏢 {name}",
         "ha": "🎉 *Ka shiga ƙungiyar!*\n\n🏢 {name}",
     },
-
-    # --------------------------------------------------------
-    # LANGUAGE SELECTION (merged in from the old LANGUAGE_TEXT
-    # dict — kept as one source of truth to avoid drift)
-    # --------------------------------------------------------
-    "language_choose": {
-        "en": "🌍 *Choose your language*\n\nPlease select your preferred language:",
-        "yo": "🌍 *Choose your language*\n\nPlease select your preferred language:",
-        "ig": "🌍 *Choose your language*\n\nPlease select your preferred language:",
-        "ha": "🌍 *Choose your language*\n\nPlease select your preferred language:",
-    },
-    "language_saved": {
-        "en": "✅ Language saved: *English*",
-        "yo": "✅ A ti fipamọ ede rẹ: *Yoruba*",
-        "ig": "✅ Ahọpụtala asụsụ gị: *Igbo*",
-        "ha": "✅ An adana harshenka: *Hausa*",
-    },
-    "send_start_to_continue": {
-        "en": "Send /start to continue.",
-        "yo": "Jọwọ tẹ /start lati tẹsiwaju.",
-        "ig": "Biko pị /start iji gaa n'ihu.",
-        "ha": "Da fatan danna /start don ci gaba.",
-    },
-
-    # --------------------------------------------------------
-    # ORGANIZATION DASHBOARD
-    # --------------------------------------------------------
-    "org_not_found": {
-        "en": "❌ Organization not found.",
-        "yo": "❌ A ko ri ẹgbẹ yii.",
-        "ig": "❌ Achọtaghị otu a.",
-        "ha": "❌ Ba a sami ƙungiyar ba.",
-    },
-    "invalid_member": {
-        "en": "❌ Invalid member.",
-        "yo": "❌ Ọmọ ẹgbẹ́ tí kò tọ́.",
-        "ig": "❌ Onye otu na-ezighị ezi.",
-        "ha": "❌ Memba mara inganci.",
-    },
-    "member_not_found": {
-        "en": "❌ Member not found.",
-        "yo": "❌ A kò rí ọmọ ẹgbẹ́ yìí.",
-        "ig": "❌ Achọtaghị onye otu a.",
-        "ha": "❌ Ba a sami memba ba.",
-    },
-    "admin_role_label": {
-        "en": "👑 Organization Administrator",
-        "yo": "👑 Alábòójútó Ẹgbẹ́",
-        "ig": "👑 Onye Nchịkwa Otu",
-        "ha": "👑 Shugaban Ƙungiya",
-    },
-    "admin_dashboard_prompt": {
-        "en": "What would you like to manage?",
-        "yo": "Kini o fẹ́ ṣàkóso?",
-        "ig": "Gịnị ka ị chọrọ ijikwa?",
-        "ha": "Me kake so ka kula?",
-    },
-    "member_role_label": {
-        "en": "👤 Organization Member",
-        "yo": "👤 Ọmọ Ẹgbẹ́",
-        "ig": "👤 Onye Otu",
-        "ha": "👤 Memban Ƙungiya",
-    },
-    "member_dashboard_prompt": {
-        "en": "What would you like to view?",
-        "yo": "Kini o fẹ́ wò?",
-        "ig": "Gịnị ka ị chọrọ ile?",
-        "ha": "Me kake so ka gani?",
-    },
-    "btn_create_contribution": {
-        "en": "➕ Create Contribution",
-        "yo": "➕ Ṣẹda Idasi",
-        "ig": "➕ Mepụta Onyinye",
-        "ha": "➕ Ƙirƙiri Gudummawa",
-    },
-    "btn_members": {
-        "en": "👥 Members",
-        "yo": "👥 Awọn ọmọ ẹgbẹ́",
-        "ig": "👥 Ndị otu",
-        "ha": "👥 Membobi",
-    },
-    "btn_contributions": {
-        "en": "💰 Contributions",
-        "yo": "💰 Awọn idasi",
-        "ig": "💰 Onyinye",
-        "ha": "💰 Gudummawa",
-    },
-    "btn_reports": {
-        "en": "📊 Reports",
-        "yo": "📊 Àwọn Ìjábọ̀",
-        "ig": "📊 Akụkọ",
-        "ha": "📊 Rahotanni",
-    },
-    "btn_settings": {
-        "en": "⚙️ Settings",
-        "yo": "⚙️ Ètò",
-        "ig": "⚙️ Ntọala",
-        "ha": "⚙️ Saitunan",
-    },
-    "btn_switch_org": {
-        "en": "🔄 Switch Organization",
-        "yo": "🔄 Yi Ẹgbẹ́ pada",
-        "ig": "🔄 Gbanwee Otu",
-        "ha": "🔄 Canza Ƙungiya",
-    },
-    "btn_my_contributions": {
-        "en": "💰 My Contributions",
-        "yo": "💰 Awọn idasi mi",
-        "ig": "💰 Onyinye m",
-        "ha": "💰 Gudummawata",
-    },
-    "btn_outstanding": {
-        "en": "📅 Outstanding",
-        "yo": "📅 Àwọn tí ó ṣẹ́kù",
-        "ig": "📅 Ndị fọdụrụ",
-        "ha": "📅 Wanda Ya Rage",
-    },
-    "btn_my_history": {
-        "en": "📊 My History",
-        "yo": "📊 Ìtàn mi",
-        "ig": "📊 Akụkọ m",
-        "ha": "📊 Tarihina",
-    },
-    "admin_only": {
-        "en": "❌ Only the administrator can do this.",
-        "yo": "❌ Àlábòójútó nìkan ni ó lè ṣe èyí.",
-        "ig": "❌ Naanị onye nchịkwa nwere ike ime nke a.",
-        "ha": "❌ Shugaba kaɗai ne zai iya yin wannan.",
-    },
-    "payment_already_processed": {
-        "en": "⚠️ This payment has already been handled by another action — no change was made.",
-        "yo": "⚠️ Owó yìí ti jẹ́ mímú tán tẹ́lẹ̀ — kò sí ohun tí a yí padà.",
-        "ig": "⚠️ Ejirila ego a mee ihe na mbụ — enweghị mgbanwe e mere.",
-        "ha": "⚠️ An riga an sarrafa wannan kuɗin — babu wani canji da aka yi.",
-    },
-
-    # --------------------------------------------------------
-    # CREATE CONTRIBUTION SCHEME
-    # --------------------------------------------------------
-    "create_contribution_prompt": {
-        "en": "➕ *Create Contribution*\n\nWhat should this contribution be called?\n\nExample:\nWeekly Welfare",
-        "yo": "➕ *Ṣẹda Idasi*\n\nKí ni orúkọ tí o fẹ́ pè idasi yìí?\n\nÀpẹẹrẹ:\nOwo Ìrànlọ́wọ́ Ọ̀sọ̀ọ̀sẹ̀",
-        "ig": "➕ *Mepụta Onyinye*\n\nKedu aha ị chọrọ ịkpọ onyinye a?\n\nỌmụmaatụ:\nEnyemaka Kwa Izu",
-        "ha": "➕ *Ƙirƙiri Gudummawa*\n\nMe za a kira wannan gudummawa?\n\nMisali:\nTaimakon Mako-mako",
-    },
-    "invalid_scheme_name": {
-        "en": "Please enter a valid contribution name.",
-        "yo": "Jọwọ tẹ orúkọ idasi tó tọ́ sí i.",
-        "ig": "Biko tinye aha onyinye ziri ezi.",
-        "ha": "Da fatan shigar da sunan gudummawa mai inganci.",
-    },
-    "scheme_amount_prompt": {
-        "en": "💰 How much should members contribute?\n\nExample:\n`500`",
-        "yo": "💰 Èló ni àwọn ọmọ ẹgbẹ́ yóò dá sí?\n\nÀpẹẹrẹ:\n`500`",
-        "ig": "💰 Ego ole ka ndị otu ga-enye?\n\nỌmụmaatụ:\n`500`",
-        "ha": "💰 Nawa ne membobi za su bayar?\n\nMisali:\n`500`",
-    },
-    "invalid_amount": {
-        "en": "Please enter a valid amount.",
-        "yo": "Jọwọ tẹ iye owó tó tọ́ sí i.",
-        "ig": "Biko tinye ego ziri ezi.",
-        "ha": "Da fatan shigar da adadin da ya dace.",
-    },
-    "scheme_frequency_prompt": {
-        "en": "💵 Amount: ₦{amount}\n\nHow often should members contribute?",
-        "yo": "💵 Iye owó: ₦{amount}\n\nBí wo ni àwọn ọmọ ẹgbẹ́ yóò ṣe máa dá sí?",
-        "ig": "💵 Ego: ₦{amount}\n\nOlee ugboro ndị otu ga-enye?",
-        "ha": "💵 Adadi: ₦{amount}\n\nSau nawa membobi za su bayar?",
-    },
-    "freq_weekly": {
-        "en": "📅 Weekly",
-        "yo": "📅 Ọ̀sọ̀ọ̀sẹ̀",
-        "ig": "📅 Kwa Izu",
-        "ha": "📅 Mako-mako",
-    },
-    "freq_monthly": {
-        "en": "🗓️ Monthly",
-        "yo": "🗓️ Oṣooṣù",
-        "ig": "🗓️ Kwa Ọnwa",
-        "ha": "🗓️ Wata-wata",
-    },
-    "freq_onetime": {
-        "en": "1️⃣ One-time",
-        "yo": "1️⃣ Ẹ̀ẹ̀kan",
-        "ig": "1️⃣ Otu mgbe",
-        "ha": "1️⃣ Sau ɗaya",
-    },
-    "invalid_frequency": {
-        "en": "Please select Weekly, Monthly or One-time.",
-        "yo": "Jọwọ yan Ọ̀sọ̀ọ̀sẹ̀, Oṣooṣù tàbí Ẹ̀ẹ̀kan.",
-        "ig": "Biko họrọ Kwa Izu, Kwa Ọnwa ma ọ bụ Otu mgbe.",
-        "ha": "Da fatan zaɓi Mako-mako, Wata-wata ko Sau ɗaya.",
-    },
-    "weekly_due_prompt": {
-        "en": "Which day is the contribution due?",
-        "yo": "Ọjọ́ wo ni idasi náà máa ṣẹlẹ̀?",
-        "ig": "Kedu ụbọchị onyinye ahụ ga-abụ?",
-        "ha": "Wanne rana gudummawa take?",
-    },
-    "invalid_day": {
-        "en": "Please select a valid day.",
-        "yo": "Jọwọ yan ọjọ́ tó tọ́.",
-        "ig": "Biko họrọ ụbọchị ziri ezi.",
-        "ha": "Da fatan zaɓi rana mai kyau.",
-    },
-    "monthly_due_prompt": {
-        "en": "Which day of the month is it due?\n\nEnter a number from 1 to 31.\n\nExample: `25`",
-        "yo": "Ọjọ́ wo nínú oṣù ni ó máa ṣẹlẹ̀?\n\nTẹ nọ́mbà kan láti 1 sí 31.\n\nÀpẹẹrẹ: `25`",
-        "ig": "Kedu ụbọchị nke ọnwa ka ọ ga-abụ?\n\nTinye nọmba site na 1 ruo 31.\n\nỌmụmaatụ: `25`",
-        "ha": "Wace rana ce a cikin wata?\n\nShigar da lamba daga 1 zuwa 31.\n\nMisali: `25`",
-    },
-    "invalid_month_day": {
-        "en": "Please enter a number between 1 and 31.",
-        "yo": "Jọwọ tẹ nọ́mbà láàrin 1 sí 31.",
-        "ig": "Biko tinye nọmba dị n'agbata 1 na 31.",
-        "ha": "Da fatan shigar da lamba tsakanin 1 zuwa 31.",
-    },
-    "scheme_created": {
-        "en": "🎉 *Contribution created successfully!*\n\n━━━━━━━━━━━━━━━━━━\n📝 {name}\n💵 ₦{amount}\n🔄 {frequency}\n📅 {due_day}\n━━━━━━━━━━━━━━━━━━\n\n👥 Obligations created for *{count} member(s)*.",
-        "yo": "🎉 *A ṣẹ̀dá idasi ní àṣeyọrí!*\n\n━━━━━━━━━━━━━━━━━━\n📝 {name}\n💵 ₦{amount}\n🔄 {frequency}\n📅 {due_day}\n━━━━━━━━━━━━━━━━━━\n\n👥 A ti ṣẹ̀dá ojúṣe fún *ọmọ ẹgbẹ́ {count}*.",
-        "ig": "🎉 *E mepụtala onyinye nke ọma!*\n\n━━━━━━━━━━━━━━━━━━\n📝 {name}\n💵 ₦{amount}\n🔄 {frequency}\n📅 {due_day}\n━━━━━━━━━━━━━━━━━━\n\n👥 E mepụtaara *ndị otu {count}* ọrụ.",
-        "ha": "🎉 *An ƙirƙiri gudummawa cikin nasara!*\n\n━━━━━━━━━━━━━━━━━━\n📝 {name}\n💵 ₦{amount}\n🔄 {frequency}\n📅 {due_day}\n━━━━━━━━━━━━━━━━━━\n\n👥 An ƙirƙiri wajibi ga *membobi {count}*.",
-    },
-    "scheme_save_error": {
-        "en": "Something went wrong while creating the contribution.",
-        "yo": "Ohun kan kò ṣiṣẹ́ nígbà tí à ń ṣẹ̀dá idasi náà.",
-        "ig": "Ihe adịghị mma mere mgbe a na-emepụta onyinye ahụ.",
-        "ha": "Wani abu ya faru yayin ƙirƙirar gudummawar.",
-    },
-
-    # --------------------------------------------------------
-    # MEMBERS LIST / MEMBER PROFILE
-    # --------------------------------------------------------
-    "members_title": {
-        "en": "👥 *Members — {org}*",
-        "yo": "👥 *Àwọn ọmọ ẹgbẹ́ — {org}*",
-        "ig": "👥 *Ndị otu — {org}*",
-        "ha": "👥 *Membobi — {org}*",
-    },
-    "no_members": {
-        "en": "No members have joined yet.",
-        "yo": "Kò sí ọmọ ẹgbẹ́ tí ó ti dàpọ̀ mọ́ ọn síbẹ̀.",
-        "ig": "Ọ dịbeghị onye otu sonyeere.",
-        "ha": "Babu memba da ya shiga tukuna.",
-    },
-    "members_summary": {
-        "en": "Total members: *{count}*\n\n🟢 No outstanding issue\n🟡 Pending\n🔴 Has missed contribution\n⚪ No contribution record yet\n\nTap a member to view their details.",
-        "yo": "Àpapọ̀ ọmọ ẹgbẹ́: *{count}*\n\n🟢 Kò sí ìṣòro\n🟡 Ó ń dúró\n🔴 Ó ti pàdánù idasi\n⚪ Kò sí ìtàn idasi síbẹ̀\n\nTẹ orúkọ ọmọ ẹgbẹ́ láti wo àlàyé wọn.",
-        "ig": "Ndị otu niile: *{count}*\n\n🟢 Enweghị nsogbu\n🟡 Na-eche\n🔴 Ehiwo onyinye\n⚪ Enwebeghị ndekọ onyinye\n\nPịa aha onye otu iji lee nkọwa ha.",
-        "ha": "Jimillar membobi: *{count}*\n\n🟢 Babu matsala\n🟡 Ana jira\n🔴 Ya rasa gudummawa\n⚪ Babu bayanan gudummawa tukuna\n\nDanna sunan memba don ganin bayanansu.",
-    },
-    "back_to_members": {
-        "en": "⬅️ Back to Members",
-        "yo": "⬅️ Padà sí Àwọn Ọmọ Ẹgbẹ́",
-        "ig": "⬅️ Laghachi na Ndị Otu",
-        "ha": "⬅️ Koma zuwa Membobi",
-    },
-    "member_profile_header": {
-        "en": "👤 *{name}*\n\n📊 *Contribution Overview*\n━━━━━━━━━━━━━━━━━━\nTotal records: {total}\n🟢 Paid: {paid}\n🟡 Pending: {pending}\n🔴 Missed: {missed}\n📈 Payment rate: {rate}%\n\n",
-        "yo": "👤 *{name}*\n\n📊 *Àlàyé Idasi*\n━━━━━━━━━━━━━━━━━━\nÀpapọ̀: {total}\n🟢 Tí a san: {paid}\n🟡 Tí ń dúró: {pending}\n🔴 Tí ó pàdánù: {missed}\n📈 Ìwọ̀n sísan: {rate}%\n\n",
-        "ig": "👤 *{name}*\n\n📊 *Nkọwa Onyinye*\n━━━━━━━━━━━━━━━━━━\nOnu ọgụgụ: {total}\n🟢 Akwụọla: {paid}\n🟡 Na-eche: {pending}\n🔴 Ehiwo: {missed}\n📈 Ọnụego ịkwụ ụgwọ: {rate}%\n\n",
-        "ha": "👤 *{name}*\n\n📊 *Bayanin Gudummawa*\n━━━━━━━━━━━━━━━━━━\nJimlar bayanai: {total}\n🟢 An biya: {paid}\n🟡 Ana jira: {pending}\n🔴 An rasa: {missed}\n📈 Adadin biya: {rate}%\n\n",
-    },
-    "recent_contributions_header": {
-        "en": "📋 *Recent Contributions*\n━━━━━━━━━━━━━━━━━━\n",
-        "yo": "📋 *Àwọn Idasi Tuntun*\n━━━━━━━━━━━━━━━━━━\n",
-        "ig": "📋 *Onyinye Ọhụrụ*\n━━━━━━━━━━━━━━━━━━\n",
-        "ha": "📋 *Sabbin Gudummawa*\n━━━━━━━━━━━━━━━━━━\n",
-    },
-    "no_contribution_records": {
-        "en": "No contribution records yet.",
-        "yo": "Kò sí ìtàn idasi síbẹ̀.",
-        "ig": "Enwebeghị ndekọ onyinye.",
-        "ha": "Babu bayanan gudummawa tukuna.",
-    },
-    "status_paid": {
-        "en": "🟢 Paid", "yo": "🟢 Tí a san", "ig": "🟢 Akwụọla", "ha": "🟢 An biya",
-    },
-    "status_missed": {
-        "en": "🔴 Missed", "yo": "🔴 Tí ó pàdánù", "ig": "🔴 Ehiwo", "ha": "🔴 An rasa",
-    },
-    "status_submitted": {
-        "en": "🔵 Submitted", "yo": "🔵 Tí a fi ránṣẹ́", "ig": "🔵 Ezitela", "ha": "🔵 An aika",
-    },
-    "status_pending": {
-        "en": "🟡 Pending", "yo": "🟡 Ó ń dúró", "ig": "🟡 Na-eche", "ha": "🟡 Ana jira",
-    },
-    "status_payment_submitted_full": {
-        "en": "🔵 Payment Submitted", "yo": "🔵 Owó Tí A Fi Ránṣẹ́", "ig": "🔵 E Zitere Ego", "ha": "🔵 An Aika Kuɗi",
-    },
-
-    # --------------------------------------------------------
-    # PAYMENT SUBMISSIONS (ADMIN REVIEW)
-    # --------------------------------------------------------
-    "payment_submissions_title": {
-        "en": "💰 *Payment Submissions*\n\nThere are no payments waiting for verification.",
-        "yo": "💰 *Àwọn Owó Tí A Fi Ránṣẹ́*\n\nKò sí owó tí ó ń dúró de ìmúdájú.",
-        "ig": "💰 *Ego E Zitere*\n\nEnweghị ego na-eche nkwenye.",
-        "ha": "💰 *Kuɗin da Aka Aika*\n\nBabu kuɗin da ake jira a tabbatar.",
-    },
-    "submission_detail": {
-        "en": "💰 *Payment Submission*\n\n👤 {name}\n📝 {scheme}\n💵 ₦{amount}\n📅 Due: {due_date}\n💳 Method: {method}\n🔖 Reference: {reference}",
-        "yo": "💰 *Owó Tí A Fi Ránṣẹ́*\n\n👤 {name}\n📝 {scheme}\n💵 ₦{amount}\n📅 Ọjọ́: {due_date}\n💳 Ọ̀nà: {method}\n🔖 Ìtọ́kasí: {reference}",
-        "ig": "💰 *Ego E Zitere*\n\n👤 {name}\n📝 {scheme}\n💵 ₦{amount}\n📅 Ụbọchị: {due_date}\n💳 Ụzọ: {method}\n🔖 Ntụaka: {reference}",
-        "ha": "💰 *Kuɗin da Aka Aika*\n\n👤 {name}\n📝 {scheme}\n💵 ₦{amount}\n📅 Ranar biya: {due_date}\n💳 Hanya: {method}\n🔖 Lambar tunani: {reference}",
-    },
-    "btn_confirm": {
-        "en": "✅ Confirm", "yo": "✅ Jẹ́rìí sí i", "ig": "✅ Kwenye", "ha": "✅ Tabbatar",
-    },
-    "btn_reject": {
-        "en": "❌ Reject", "yo": "❌ Kọ̀", "ig": "❌ Jụ", "ha": "❌ Ƙi",
-    },
-    "reports_placeholder": {
-        "en": "📊 *Reports*\n\nFull contribution reports will be added in the next stage.",
-        "yo": "📊 *Ìjábọ̀*\n\nÌjábọ̀ kíkún nípa idasi yóò dé ní ìgbésẹ̀ tí ń bọ̀.",
-        "ig": "📊 *Akụkọ*\n\nAkụkọ onyinye zuru ezu ga-abịa n'oge na-abịa.",
-        "ha": "📊 *Rahotanni*\n\nCikakken rahoton gudummawa zai zo a matakin gaba.",
-    },
-    "settings_placeholder": {
-        "en": "⚙️ *Organization Settings*\n\nSettings will be added later.",
-        "yo": "⚙️ *Ètò Ẹgbẹ́*\n\nÀwọn ètò yóò dé lẹ́yìn-nà.",
-        "ig": "⚙️ *Ntọala Otu*\n\nA ga-agbakwunye ntọala mgbe e mesịrị.",
-        "ha": "⚙️ *Saitunan Ƙungiya*\n\nZa a ƙara saitunan daga baya.",
-    },
-
-    # --------------------------------------------------------
-    # MEMBER OBLIGATIONS
-    # --------------------------------------------------------
-    "no_obligations": {
-        "en": "🎉 You have no contribution obligations to display.",
-        "yo": "🎉 O kò ní ojúṣe idasi kankan lọ́wọ́lọ́wọ́.",
-        "ig": "🎉 Ị nweghị ọrụ onyinye ọ bụla igosi.",
-        "ha": "🎉 Ba ka da wani wajibin gudummawa da za a nuna.",
-    },
-    "obligation_card": {
-        "en": "📝 *{scheme}*\n\n💵 Amount: ₦{amount}\n📅 Due: {due_date}\n📌 Status: {status}\n",
-        "yo": "📝 *{scheme}*\n\n💵 Iye owó: ₦{amount}\n📅 Ọjọ́: {due_date}\n📌 Ipò: {status}\n",
-        "ig": "📝 *{scheme}*\n\n💵 Ego: ₦{amount}\n📅 Ụbọchị: {due_date}\n📌 Ọnọdụ: {status}\n",
-        "ha": "📝 *{scheme}*\n\n💵 Adadi: ₦{amount}\n📅 Ranar biya: {due_date}\n📌 Matsayi: {status}\n",
-    },
-    "btn_i_paid": {
-        "en": "✅ I Paid", "yo": "✅ Mo ti san", "ig": "✅ Akwụọla m", "ha": "✅ Na biya",
-    },
-
-    # --------------------------------------------------------
-    # PAYMENT FLOW (MEMBER)
-    # --------------------------------------------------------
-    "obligation_not_found": {
-        "en": "❌ Contribution obligation not found.",
-        "yo": "❌ A kò rí ojúṣe idasi yìí.",
-        "ig": "❌ Achọtaghị ọrụ onyinye a.",
-        "ha": "❌ Ba a sami wajibin gudummawa ba.",
-    },
-    "not_your_obligation": {
-        "en": "❌ This contribution does not belong to you.",
-        "yo": "❌ Idasi yìí kì í ṣe tìrẹ.",
-        "ig": "❌ Onyinye a abụghị nke gị.",
-        "ha": "❌ Wannan gudummawar ba naka ba ne.",
-    },
-    "payment_method_question": {
-        "en": "💳 *How did you make this payment?*",
-        "yo": "💳 *Báwo ni o ṣe san owó yìí?*",
-        "ig": "💳 *Kedu ka i si kwụọ ụgwọ a?*",
-        "ha": "💳 *Ta yaya ka biya wannan kuɗin?*",
-    },
-    "pay_cash": {
-        "en": "💵 Cash", "yo": "💵 Owó lọ́wọ́", "ig": "💵 Ego Aka", "ha": "💵 Kuɗi",
-    },
-    "pay_bank": {
-        "en": "🏦 Bank Transfer", "yo": "🏦 Ìfìránṣẹ́ Báńkì", "ig": "🏦 Nnyefe Ụlọ Akụ", "ha": "🏦 Canja Wurin Banki",
-    },
-    "pay_other": {
-        "en": "📱 Other", "yo": "📱 Òmíràn", "ig": "📱 Ọzọ", "ha": "📱 Wani",
-    },
-    "invalid_payment_method": {
-        "en": "Please choose a payment method.",
-        "yo": "Jọwọ yan ọ̀nà ìsanwó.",
-        "ig": "Biko họrọ ụzọ ịkwụ ụgwọ.",
-        "ha": "Da fatan zaɓi hanyar biya.",
-    },
-    "payment_reference_prompt": {
-        "en": "🔖 *Payment Reference*\n\nEnter a payment reference, receipt number, or short description.\n\nIf you paid by cash, you can type:\n`Cash payment`",
-        "yo": "🔖 *Ìtọ́kasí Ìsanwó*\n\nTẹ ìtọ́kasí owó, nọ́mbà rẹ́síìtì, tàbí àlàyé kúkúrú sí i.\n\nBí o bá san lọ́wọ́, o lè kọ:\n`Cash payment`",
-        "ig": "🔖 *Ntụaka Ịkwụ Ụgwọ*\n\nTinye ntụaka ụgwọ, nọmba akwụkwọ ego, ma ọ bụ nkọwa dị mkpụmkpụ.\n\nỌ bụrụ na ị kwụrụ ụgwọ ego aka, i nwere ike ide:\n`Cash payment`",
-        "ha": "🔖 *Lambar Tunani ta Biya*\n\nShigar da lambar tunani, lambar rasit, ko taƙaitaccen bayani.\n\nIdan ka biya da kuɗi, za ka iya rubuta:\n`Cash payment`",
-    },
-    "payment_flow_error": {
-        "en": "Something went wrong. Please try again.",
-        "yo": "Ohun kan kò ṣiṣẹ́. Jọwọ tún gbìyànjú.",
-        "ig": "Ihe adịghị mma mere. Biko nwaa ọzọ.",
-        "ha": "Wani abu ya faru. Da fatan sake gwadawa.",
-    },
-    "payment_already_submitted": {
-        "en": "⚠️ This payment has already been submitted or processed.",
-        "yo": "⚠️ Owó yìí ti jẹ́ fífi ránṣẹ́ tàbí ṣíṣe àyẹ̀wò rẹ̀ tẹ́lẹ̀.",
-        "ig": "⚠️ Ezitela ego a ma ọ bụ ahazila ya ugbua.",
-        "ha": "⚠️ An riga an aika ko sarrafa wannan kuɗin.",
-    },
-    "payment_submitted_success": {
-        "en": "🔵 *Payment submitted!*\n\nYour payment has been sent to the organization administrator for verification.\n\nYou'll see it as *Paid* once it is confirmed.",
-        "yo": "🔵 *Owó ti fi ránṣẹ́!*\n\nA ti fi owó rẹ ránṣẹ́ sí àlábòójútó ẹgbẹ́ fún ìmúdájú.\n\nYóò farahàn gẹ́gẹ́ bí *Tí a san* nígbà tí a bá jẹ́rìí sí i.",
-        "ig": "🔵 *Ezitela ego!*\n\nEzitela ego gị nye onye nchịkwa otu iji kwenye ya.\n\nỊ ga-ahụ ya dịka *Akwụọla* mgbe e kwenyesịrị ya.",
-        "ha": "🔵 *An aika kuɗi!*\n\nAn aika kuɗin ka zuwa ga shugaban ƙungiya don tabbatarwa.\n\nZa ka ga shi a matsayin *An biya* da zarar an tabbatar.",
-    },
-
-    # --------------------------------------------------------
-    # PAYMENT CONFIRM / REJECT (ADMIN)
-    # --------------------------------------------------------
-    "payment_record_not_found": {
-        "en": "Payment record not found.",
-        "yo": "A kò rí ìtàn owó yìí.",
-        "ig": "Achọtaghị ndekọ ego.",
-        "ha": "Ba a sami bayanin kuɗin ba.",
-    },
-    "verify_admin_only": {
-        "en": "❌ Only the organization administrator can verify payments.",
-        "yo": "❌ Àlábòójútó ẹgbẹ́ nìkan ni ó lè jẹ́rìí owó.",
-        "ig": "❌ Naanị onye nchịkwa otu nwere ike ikwenye ego.",
-        "ha": "❌ Shugaban ƙungiya kaɗai ne zai iya tabbatar da kuɗi.",
-    },
-    "payment_confirmed_admin": {
-        "en": "🟢 *Payment Confirmed*\n\n👤 {name}\n📝 {scheme}\n💵 ₦{amount}\n\nThe contribution has been recorded.",
-        "yo": "🟢 *A ti Jẹ́rìí sí Owó*\n\n👤 {name}\n📝 {scheme}\n💵 ₦{amount}\n\nA ti kọ idasi náà sílẹ̀.",
-        "ig": "🟢 *E Kwenyela Ego*\n\n👤 {name}\n📝 {scheme}\n💵 ₦{amount}\n\nEdekọla onyinye ahụ.",
-        "ha": "🟢 *An Tabbatar da Kuɗi*\n\n👤 {name}\n📝 {scheme}\n💵 ₦{amount}\n\nAn rubuta gudummawar.",
-    },
-    "payment_confirmed_member": {
-        "en": "🟢 *Payment Confirmed!*\n\nYour ₦{amount} contribution for *{scheme}* has been confirmed.\n\nThank you! 🙌",
-        "yo": "🟢 *A ti Jẹ́rìí sí Owó Rẹ!*\n\nIdasi rẹ ti ₦{amount} fún *{scheme}* ti jẹ́ ìmúdájú.\n\nA dúpẹ́! 🙌",
-        "ig": "🟢 *E Kwenyela Ego Gị!*\n\nOnyinye gị nke ₦{amount} maka *{scheme}* ekwenyela.\n\nDaalụ! 🙌",
-        "ha": "🟢 *An Tabbatar da Kuɗin Ka!*\n\nGudummawar ku ta ₦{amount} don *{scheme}* an tabbatar.\n\nNa gode! 🙌",
-    },
-    "payment_rejected_admin": {
-        "en": "❌ *Payment Rejected*\n\n👤 {name}\n📝 {scheme}\n\nThe payment has been returned to Pending status.",
-        "yo": "❌ *A ti Kọ Owó*\n\n👤 {name}\n📝 {scheme}\n\nA ti dá owó náà padà sí ipò Tí ń dúró.",
-        "ig": "❌ *Ajụla Ego*\n\n👤 {name}\n📝 {scheme}\n\nEweghachila ego ahụ n'ọnọdụ Na-eche.",
-        "ha": "❌ *An Ƙi Kuɗi*\n\n👤 {name}\n📝 {scheme}\n\nAn mayar da kuɗin zuwa matsayin Ana jira.",
-    },
-    "payment_rejected_member": {
-        "en": "⚠️ *Payment Not Confirmed*\n\nYour payment submission for *{scheme}* was not confirmed by the administrator.\n\nPlease contact your organization administrator.",
-        "yo": "⚠️ *Owó Kò Jẹ́ Ìmúdájú*\n\nOwó tí o fi ránṣẹ́ fún *{scheme}* kò jẹ́ ìmúdájú láti ọwọ́ àlábòójútó.\n\nJọwọ kàn sí àlábòójútó ẹgbẹ́ rẹ.",
-        "ig": "⚠️ *Ekwenyeghị Ego*\n\nEgo i zitere maka *{scheme}* ka onye nchịkwa akwadobeghị.\n\nBiko kpọtụrụ onye nchịkwa otu gị.",
-        "ha": "⚠️ *Ba a Tabbatar da Kuɗi ba*\n\nAikin kuɗin ku don *{scheme}* shugaban bai tabbatar ba.\n\nDon Allah tuntuɓi shugaban ƙungiyar ku.",
-    },
-
-    # --------------------------------------------------------
-    # SCHEDULER / REMINDER MESSAGES
-    # --------------------------------------------------------
-    "reminder_due_today": {
-        "en": "🔔 *Contribution Due Today*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Due today\n\nPlease make your contribution and tap *I Paid* when you're done.",
-        "yo": "🔔 *Idasi Ọjọ́ Yìí*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Ó ń ṣẹlẹ̀ lónìí\n\nJọwọ san idasi rẹ kí o sì tẹ *Mo ti san* nígbà tí o bá parí.",
-        "ig": "🔔 *Onyinye Ka Ubochi Taa*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Taa ka ọ ga-abụ\n\nBiko kwụọ onyinye gị ma pịa *Akwụọla m* mgbe ị mechara.",
-        "ha": "🔔 *Gudummawa ta Yau*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Yau ce ranar biya\n\nDon Allah ka biya gudummawarka sannan ka danna *Na biya* idan ka gama.",
-    },
-    "reminder_due_tomorrow": {
-        "en": "🔔 *Contribution Reminder*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Due tomorrow\n\nPlease remember to make your contribution.",
-        "yo": "🔔 *Ìránnilétí Idasi*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Ó ń ṣẹlẹ̀ ní ọ̀la\n\nJọwọ rántí láti san idasi rẹ.",
-        "ig": "🔔 *Ncheta Onyinye*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Echi ka ọ ga-abụ\n\nBiko cheta ịkwụ onyinye gị.",
-        "ha": "🔔 *Tunatarwa game da Gudummawa*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Gobe ce ranar biya\n\nDon Allah ka tuna ka biya gudummawarka.",
-    },
-    "reminder_missed": {
-        "en": "🔴 *Contribution Missed*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Due: {due_date}\n\nYour contribution has been marked as *Missed*.",
-        "yo": "🔴 *Idasi Ti Pàdánù*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Ọjọ́: {due_date}\n\nA ti sàmì sí idasi rẹ gẹ́gẹ́ bí *Tí ó pàdánù*.",
-        "ig": "🔴 *Ehiwo Onyinye*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Ụbọchị: {due_date}\n\nAkọwapụtala onyinye gị dịka *Ehiwo*.",
-        "ha": "🔴 *An Rasa Gudummawa*\n\n📝 {scheme}\n💵 ₦{amount}\n📅 Ranar biya: {due_date}\n\nAn yiwa gudummawarka alama a matsayin *An rasa*.",
-    },
-
-    # --------------------------------------------------------
-    # CANCEL
-    # --------------------------------------------------------
-    "action_cancelled": {
-        "en": "❌ Action cancelled.\n\nType /start to begin again.",
-        "yo": "❌ A ti fagilé iṣe náà.\n\nTẹ /start láti tún bẹ̀rẹ̀.",
-        "ig": "❌ Akagbuola omume ahụ.\n\nPị /start iji malite ọzọ.",
-        "ha": "❌ An soke aikin.\n\nDanna /start don sake farawa.",
-    },
-
-    # --------------------------------------------------------
-    # ORGANIZATION SETTINGS
-    # --------------------------------------------------------
-    "btn_rename_org": {
-        "en": "✏️ Rename Organization",
-        "yo": "✏️ Yí Orúkọ Ẹgbẹ́ padà",
-        "ig": "✏️ Gbanwee Aha Otu",
-        "ha": "✏️ Canza Sunan Ƙungiya",
-    },
-    "btn_invite_code": {
-        "en": "🔑 Invite Code",
-        "yo": "🔑 Koodu Ìkésí",
-        "ig": "🔑 Koodu Ịkpọ Òkù",
-        "ha": "🔑 Lambar Gayyata",
-    },
-    "btn_manage_schemes": {
-        "en": "📋 Manage Contribution Schemes",
-        "yo": "📋 Ṣàkóso Àwọn Idasi",
-        "ig": "📋 Jikwaa Onyinye",
-        "ha": "📋 Kula da Gudummawa",
-    },
-    "btn_remove_member": {
-        "en": "👤 Remove a Member",
-        "yo": "👤 Yọ Ọmọ Ẹgbẹ́ kúrò",
-        "ig": "👤 Wepụ Onye Otu",
-        "ha": "👤 Cire Memba",
-    },
-    "btn_delete_org": {
-        "en": "🗑️ Delete Organization",
-        "yo": "🗑️ Pa Ẹgbẹ́ rẹ́",
-        "ig": "🗑️ Hichapụ Otu",
-        "ha": "🗑️ Share Ƙungiya",
-    },
-    "btn_back_to_dashboard": {
-        "en": "⬅️ Back to Dashboard",
-        "yo": "⬅️ Padà sí Dasibọ́ọ̀dù",
-        "ig": "⬅️ Laghachi na Dashboard",
-        "ha": "⬅️ Koma zuwa Dashboard",
-    },
-    "settings_menu_title": {
-        "en": "⚙️ *Organization Settings — {org}*\n\nWhat would you like to do?",
-        "yo": "⚙️ *Ètò Ẹgbẹ́ — {org}*\n\nKini o fẹ́ ṣe?",
-        "ig": "⚙️ *Ntọala Otu — {org}*\n\nGịnị ka ị chọrọ ime?",
-        "ha": "⚙️ *Saitunan Ƙungiya — {org}*\n\nMe kake so ka yi?",
-    },
-    "rename_prompt": {
-        "en": "✏️ *Rename Organization*\n\nEnter the new organization name.",
-        "yo": "✏️ *Yí Orúkọ Ẹgbẹ́ padà*\n\nTẹ orúkọ tuntun ẹgbẹ́ náà sí i.",
-        "ig": "✏️ *Gbanwee Aha Otu*\n\nTinye aha ọhụrụ nke otu ahụ.",
-        "ha": "✏️ *Canza Sunan Ƙungiya*\n\nShigar da sabon sunan ƙungiyar.",
-    },
-    "org_renamed": {
-        "en": "✅ Organization renamed to *{name}*.",
-        "yo": "✅ A ti yí orúkọ ẹgbẹ́ padà sí *{name}*.",
-        "ig": "✅ Agbanweela aha otu ka ọ bụrụ *{name}*.",
-        "ha": "✅ An canza sunan ƙungiya zuwa *{name}*.",
-    },
-    "invite_code_display": {
-        "en": "🔑 *Invite Code*\n\n`{code}`\n\nShare this code with people you want to join. Regenerating it will make the old code stop working.",
-        "yo": "🔑 *Koodu Ìkésí*\n\n`{code}`\n\nPin koodu yìí pẹ̀lú àwọn tí o fẹ́ kí wọn darapọ̀. Bí o bá ṣẹ̀dá tuntun, èyí àtijọ́ kò ní ṣiṣẹ́ mọ́.",
-        "ig": "🔑 *Koodu Ịkpọ Òkù*\n\n`{code}`\n\nKekọrịta koodu a na ndị ị chọrọ ka ha sonyere. Ọ bụrụ na e mepụta ọzọ, nke ochie agaghị arụ ọrụ ọzọ.",
-        "ha": "🔑 *Lambar Gayyata*\n\n`{code}`\n\nRaba wannan lambar da mutanen da kake so su shiga. Idan ka sabunta ta, tsohuwar ba za ta yi aiki ba.",
-    },
-    "btn_regenerate_code": {
-        "en": "🔄 Regenerate Invite Code",
-        "yo": "🔄 Ṣẹda Koodu Tuntun",
-        "ig": "🔄 Mepụta Koodu Ọhụrụ",
-        "ha": "🔄 Sabunta Lambar Gayyata",
-    },
-    "invite_code_regenerated": {
-        "en": "✅ *New Invite Code*\n\n`{code}`\n\nThe old code no longer works.",
-        "yo": "✅ *Koodu Tuntun*\n\n`{code}`\n\nÈyí àtijọ́ kò ṣiṣẹ́ mọ́.",
-        "ig": "✅ *Koodu Ọhụrụ*\n\n`{code}`\n\nNke ochie anaghị arụkwa ọrụ ọzọ.",
-        "ha": "✅ *Sabuwar Lambar Gayyata*\n\n`{code}`\n\nTsohuwar ba ta ƙara aiki ba.",
-    },
-    "schemes_manage_title": {
-        "en": "📋 *Manage Contribution Schemes — {org}*\n\nTap a scheme to activate or deactivate it. Deactivating stops new obligations from being created — existing ones are unaffected.",
-        "yo": "📋 *Ṣàkóso Àwọn Idasi — {org}*\n\nTẹ idasi kan láti mú ṣiṣẹ́ tàbí dá dúró. Dídádúró yóò dá ẹ̀dá ojúṣe tuntun dúró — àwọn tí ó ti wà kò ní kan.",
-        "ig": "📋 *Jikwaa Onyinye — {org}*\n\nPịa onyinye iji mee ka ọ rụọ ọrụ ma ọ bụ kwụsị. Ịkwụsị ga-egbochi ọrụ ọhụrụ ịmalite — nke ndị dị ugbua agaghị emetụta ha.",
-        "ha": "📋 *Kula da Gudummawa — {org}*\n\nDanna gudummawa don kunna ko kashe ta. Kashewa zai dakatar da sabbin wajibai — waɗanda ke akwai ba za su shafa ba.",
-    },
-    "scheme_active_label": {
-        "en": "🟢 Active", "yo": "🟢 Ń ṣiṣẹ́", "ig": "🟢 Na-arụ ọrụ", "ha": "🟢 Yana Aiki",
-    },
-    "scheme_inactive_label": {
-        "en": "⚪ Inactive", "yo": "⚪ Kò ń ṣiṣẹ́", "ig": "⚪ Anaghị arụ ọrụ", "ha": "⚪ Ba Ya Aiki",
-    },
-    "no_schemes": {
-        "en": "No contribution schemes have been created yet.",
-        "yo": "Kò sí idasi kankan tí a ti ṣẹ̀dá síbẹ̀.",
-        "ig": "Emebeghị onyinye ọ bụla.",
-        "ha": "Ba a ƙirƙiri wata gudummawa ba tukuna.",
-    },
-    "scheme_toggled_activated": {
-        "en": "✅ *{name}* is now active.",
-        "yo": "✅ *{name}* ń ṣiṣẹ́ báyìí.",
-        "ig": "✅ *{name}* na-arụ ọrụ ugbu a.",
-        "ha": "✅ *{name}* yana aiki yanzu.",
-    },
-    "scheme_toggled_deactivated": {
-        "en": "⚪ *{name}* is now inactive — no new obligations will be created for it.",
-        "yo": "⚪ *{name}* kò ń ṣiṣẹ́ mọ́ — kò ní sí ojúṣe tuntun fún un.",
-        "ig": "⚪ *{name}* anaghị arụkwa ọrụ — a gaghị emepụta ọrụ ọhụrụ maka ya.",
-        "ha": "⚪ *{name}* ba ya aiki yanzu — ba za a ƙirƙiri sabon wajibi gare shi ba.",
-    },
-    "remove_member_title": {
-        "en": "👤 *Remove a Member — {org}*\n\nTap a member to remove them from the organization. Their existing contribution records are kept, but they'll lose access to this organization.",
-        "yo": "👤 *Yọ Ọmọ Ẹgbẹ́ kúrò — {org}*\n\nTẹ ọmọ ẹgbẹ́ kan láti yọ wọ́n kúrò nínú ẹgbẹ́ náà. Ìtàn idasi wọn yóò dúró, ṣùgbọ́n wọn kò ní ní ààyè sí ẹgbẹ́ yìí mọ́.",
-        "ig": "👤 *Wepụ Onye Otu — {org}*\n\nPịa onye otu iji wepụ ha n'otu ahụ. A ga-echekwa ndekọ onyinye ha, mana ha agaghị enwe ohere ịbanye n'otu a ọzọ.",
-        "ha": "👤 *Cire Memba — {org}*\n\nDanna memba don cire su daga ƙungiyar. Za a ajiye bayanan gudummawarsu, amma ba za su sami damar shiga wannan ƙungiyar ba.",
-    },
-    "no_removable_members": {
-        "en": "There are no other members to remove.",
-        "yo": "Kò sí ọmọ ẹgbẹ́ mìíràn tí ó lè yọ kúrò.",
-        "ig": "Enweghị ndị otu ọzọ ị nwere ike iwepụ.",
-        "ha": "Babu wasu membobi da za a cire.",
-    },
-    "member_removed": {
-        "en": "✅ *{name}* has been removed from the organization.",
-        "yo": "✅ A ti yọ *{name}* kúrò nínú ẹgbẹ́ náà.",
-        "ig": "✅ Ewepụla *{name}* n'otu ahụ.",
-        "ha": "✅ An cire *{name}* daga ƙungiyar.",
-    },
-    "cannot_remove_self": {
-        "en": "❌ You can't remove yourself as the organization administrator.",
-        "yo": "❌ O kò lè yọ ara rẹ kúrò gẹ́gẹ́ bí àlábòójútó ẹgbẹ́.",
-        "ig": "❌ Ị nweghị ike iwepụ onwe gị dịka onye nchịkwa otu.",
-        "ha": "❌ Ba za ka iya cire kanka a matsayin shugaban ƙungiya ba.",
-    },
-    "delete_org_confirm_prompt": {
-        "en": "🗑️ *Delete Organization*\n\nThis will permanently delete *{org}*, including all members, contribution schemes, and payment records. This cannot be undone.\n\nAre you sure?",
-        "yo": "🗑️ *Pa Ẹgbẹ́ rẹ́*\n\nÈyí yóò pa *{org}* rẹ́ pátápátá, títí kan gbogbo ọmọ ẹgbẹ́, idasi, àti ìtàn owó. A kò lè dá èyí padà.\n\nṢé o dá ọ̀kan lójú?",
-        "ig": "🗑️ *Hichapụ Otu*\n\nNke a ga-ehichapụ *{org}* kpamkpam, gụnyere ndị otu niile, onyinye, na ndekọ ego. Enweghị ike imegharị nke a.\n\nỊ ji n'aka?",
-        "ha": "🗑️ *Share Ƙungiya*\n\nWannan zai share *{org}* har abada, ciki har da dukkan membobi, gudummawa, da bayanan biya. Ba za a iya mayar da wannan baya ba.\n\nKa tabbata?",
-    },
-    "btn_delete_confirm": {
-        "en": "🗑️ Yes, Delete",
-        "yo": "🗑️ Bẹ́ẹ̀ni, Pa á rẹ́",
-        "ig": "🗑️ Ee, Hichapụ",
-        "ha": "🗑️ Ee, Share",
-    },
-    "btn_delete_cancel": {
-        "en": "✖️ Cancel",
-        "yo": "✖️ Fagilé",
-        "ig": "✖️ Kagbuo",
-        "ha": "✖️ Soke",
-    },
-    "org_deleted": {
-        "en": "✅ *{org}* has been deleted.",
-        "yo": "✅ A ti pa *{org}* rẹ́.",
-        "ig": "✅ Ehichapụla *{org}*.",
-        "ha": "✅ An share *{org}*.",
-    },
-    "delete_cancelled": {
-        "en": "Deletion cancelled.",
-        "yo": "A ti fagilé pípa á rẹ́.",
-        "ig": "Akagbuola nhichapụ.",
-        "ha": "An soke sharewa.",
-    },
 }
 
 def get_user_language(telegram_id):
@@ -957,71 +467,15 @@ def get_user_language(telegram_id):
     language = data.get(str(telegram_id), "en")
     return language if language in LANGUAGES else "en"
 
-def tr_lang(language, key, **kwargs):
-    """Translate a key for an explicit language code (used when we don't
-    have an `update`, e.g. scheduler jobs sending to a specific member)."""
+def tr(update, key, **kwargs):
+    language = get_user_language(update.effective_user.id)
     value = REG_TEXT.get(key, {}).get(language)
     if value is None:
         value = REG_TEXT.get(key, {}).get("en", key)
     return value.format(**kwargs)
 
-
-def tr(update, key, **kwargs):
+def localized_main_keyboard(update):
     language = get_user_language(update.effective_user.id)
-    return tr_lang(language, key, **kwargs)
-
-
-def match_choice(update, key, choice):
-    """Compare an incoming button/text value against the localized value
-    for `key` in the user's current language. Using this instead of a
-    hardcoded English literal is what keeps menu navigation working once
-    the user is on Yoruba/Igbo/Hausa."""
-    language = get_user_language(update.effective_user.id)
-    return choice == REG_TEXT.get(key, {}).get(language, REG_TEXT.get(key, {}).get("en"))
-
-
-# Canonical (English) weekday values used for storage, mapped to a
-# localized display label per language. The bot always stores/reads the
-# English day name in the database; only the button label is localized.
-WEEKDAYS_EN = [
-    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
-]
-
-WEEKDAY_LABELS = {
-    "en": WEEKDAYS_EN,
-    "yo": ["Ajé", "Ìsẹ́gun", "Ọjọ́rú", "Ọjọ́bọ̀", "Ẹtì", "Àbámẹ́ta", "Àìkú"],
-    "ig": ["Mọnde", "Tuzdee", "Wenezdee", "Tọọzdee", "Fraịdee", "Satọdee", "Sọndee"],
-    "ha": ["Litinin", "Talata", "Laraba", "Alhamis", "Jumma'a", "Asabar", "Lahadi"],
-}
-
-
-def weekday_keyboard(language):
-    labels = WEEKDAY_LABELS.get(language, WEEKDAYS_EN)
-    return ReplyKeyboardMarkup(
-        [
-            [labels[0], labels[1]],
-            [labels[2], labels[3]],
-            [labels[4], labels[5]],
-            [labels[6]],
-        ],
-        resize_keyboard=True,
-        one_time_keyboard=True
-    )
-
-
-def weekday_label_to_en(language, label):
-    labels = WEEKDAY_LABELS.get(language, WEEKDAYS_EN)
-    if label in labels:
-        return WEEKDAYS_EN[labels.index(label)]
-    return None
-
-
-def weekday_en_to_label(language, value):
-    if value in WEEKDAYS_EN:
-        return WEEKDAY_LABELS.get(language, WEEKDAYS_EN)[WEEKDAYS_EN.index(value)]
-    return value
-
-def main_menu_keyboard(language):
     return ReplyKeyboardMarkup(
         [
             [REG_TEXT["my_orgs"][language]],
@@ -1030,11 +484,6 @@ def main_menu_keyboard(language):
         ],
         resize_keyboard=True
     )
-
-
-def localized_main_keyboard(update):
-    language = get_user_language(update.effective_user.id)
-    return main_menu_keyboard(language)
 
 def localized_orgs_empty_keyboard(update):
     language = get_user_language(update.effective_user.id)
@@ -1046,6 +495,33 @@ def localized_orgs_empty_keyboard(update):
         ],
         resize_keyboard=True
     )
+
+LANGUAGE_TEXT = {
+    "choose": {
+        "en": "🌍 *Choose your language*\n\nPlease select your preferred language:",
+        "yo": "🌍 *Yan ede re*\n\nJowo yan ede ti o fe lo:",
+        "ig": "🌍 *Họrọ asụsụ gị*\n\nBiko họrọ asụsụ ị chọrọ iji:",
+        "ha": "🌍 *Zaɓi harshenka*\n\nDa fatan zaɓi harshen da kake son amfani da shi:",
+    },
+    "saved": {
+        "en": "✅ Language saved: *English*",
+        "yo": "✅ A ti fipamọ ede rẹ: *Yoruba*",
+        "ig": "✅ Ahọpụtala asụsụ gị: *Igbo*",
+        "ha": "✅ An adana harshenka: *Hausa*",
+    },
+    "welcome": {
+        "en": "👋 *Welcome to ContribHub!*",
+        "yo": "👋 *A kaabo si ContribHub!*",
+        "ig": "👋 *Nnọọ na ContribHub!*",
+        "ha": "👋 *Barka da zuwa ContribHub!*",
+    },
+    "name": {
+        "en": "👉 What is your full name?",
+        "yo": "👉 Jowo, so oruko kikun re?",
+        "ig": "👉 Biko, gini bụ aha gị zuru ezu?",
+        "ha": "👉 Menene cikakken sunanka?",
+    },
+}
 
 def load_user_languages():
     try:
@@ -1077,7 +553,7 @@ def language_keyboard():
 
 
 async def show_language_selection(update, context):
-    text = REG_TEXT["language_choose"]["en"]
+    text = LANGUAGE_TEXT["choose"]["en"]
     keyboard = language_keyboard()
 
     if update.callback_query:
@@ -1108,44 +584,28 @@ async def language_callback(update, context):
     save_user_language(user_id, language)
 
     await query.edit_message_text(
-        REG_TEXT["language_saved"][language],
+        LANGUAGE_TEXT["saved"][language],
         parse_mode="Markdown"
     )
 
     member = get_current_member(update)
-    chat_id = update.effective_chat.id
 
     if member:
-
-        screen, screen_id = context.user_data.get(
-            "current_screen", (None, None)
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=(
+                f"{LANGUAGE_TEXT['welcome'][language]}\n\n"
+                f"{LANGUAGE_TEXT['saved'][language]}\n\n"
+                "Send /start to continue."
+            ),
+            parse_mode="Markdown"
         )
-
-        organization = (
-            get_organization_by_id(screen_id)
-            if screen == "org_dashboard" and screen_id
-            else None
-        )
-
-        if organization:
-            admin = is_admin(member, organization)
-            context.user_data["is_admin"] = admin
-            await send_organization_dashboard_to_chat(
-                context.bot, chat_id, language, organization, admin
-            )
-        else:
-            # Either they were on the main menu, or the org they were
-            # last in no longer exists/is accessible — fall back to
-            # the main menu rather than leaving them stuck.
-            context.user_data["current_screen"] = ("main_menu", None)
-            await send_main_menu_to_chat(context.bot, chat_id, language)
-
     else:
         await context.bot.send_message(
-            chat_id=chat_id,
+            chat_id=update.effective_chat.id,
             text=(
-                f"{REG_TEXT['welcome'][language]}\n\n"
-                f"{REG_TEXT['name'][language]}"
+                f"{LANGUAGE_TEXT['welcome'][language]}\n\n"
+                f"{LANGUAGE_TEXT['name'][language]}"
             ),
             parse_mode="Markdown"
         )
@@ -1162,7 +622,15 @@ async def language_command(update, context):
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    pending_code = get_invite_code_from_start(context)
     context.user_data.clear()
+
+    if pending_code:
+        organization = get_organization_by_invite_code(pending_code)
+        if organization:
+            context.user_data["pending_invite_code"] = pending_code
+        else:
+            context.user_data["invalid_invite_link"] = True
 
     user_id = update.effective_user.id
     member = get_current_member(update)
@@ -1174,6 +642,23 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     language = get_user_language(user_id)
 
     if member:
+        if context.user_data.get("invalid_invite_link"):
+            await update.message.reply_text(
+                REG_TEXT["invite_invalid"][language]
+            )
+            return await show_organizations(update, context)
+
+        if context.user_data.get("pending_invite_code"):
+            organization = get_organization_by_invite_code(
+                context.user_data["pending_invite_code"]
+            )
+            if organization:
+                return await prompt_invite_join(
+                    update,
+                    context,
+                    organization
+                )
+
         await update.message.reply_text(
             f"{REG_TEXT['welcome'][language]}\n\n"
             f"Welcome back, {member['full_name']}!",
@@ -1230,7 +715,7 @@ async def get_phone(update, context):
     member = get_current_member(update)
 
     if member:
-        return await show_main_menu(update, context)
+        return await show_main_menu(update)
 
     telegram_id = update.effective_user.id
     name = context.user_data.get("full_name")
@@ -1261,7 +746,17 @@ async def get_phone(update, context):
             parse_mode="Markdown"
         )
 
-        return await show_main_menu(update, context)
+        pending_code = context.user_data.get("pending_invite_code")
+        if pending_code:
+            organization = get_organization_by_invite_code(pending_code)
+            if organization:
+                return await prompt_invite_join(
+                    update,
+                    context,
+                    organization
+                )
+
+        return await show_main_menu(update)
 
     except Exception as error:
         print(f"Registration error: {error}")
@@ -1338,7 +833,7 @@ async def main_menu_action(update, context):
         return ORG_NAME
 
     if choice == REG_TEXT["main_menu"][language]:
-        return await show_main_menu(update, context)
+        return await show_main_menu(update)
 
     await update.message.reply_text(tr(update, "choose_menu"))
     return MAIN_MENU
@@ -1354,9 +849,9 @@ async def select_organization(
 
     choice = update.message.text.strip()
 
-    if match_choice(update, "main_menu", choice):
+    if choice == "🏠 Main Menu":
 
-        return await show_main_menu(update, context)
+        return await show_main_menu(update)
 
     organization_name = choice.replace(
         "🏢 ",
@@ -1382,7 +877,7 @@ async def select_organization(
     if not selected:
 
         await update.message.reply_text(
-            tr(update, "org_not_found")
+            "Organization not found."
         )
 
         return ORGANIZATION_SELECTION
@@ -1402,64 +897,6 @@ async def select_organization(
 # ORGANIZATION DASHBOARD
 # ============================================================
 
-def org_dashboard_content(language, organization, admin):
-    """Build the (text, keyboard) pair for an organization dashboard,
-    independent of any `update` — shared by the normal flow and by
-    the /language redraw."""
-    if admin:
-
-        keyboard = ReplyKeyboardMarkup(
-            [
-                [REG_TEXT["btn_create_contribution"][language]],
-                [REG_TEXT["btn_members"][language]],
-                [REG_TEXT["btn_contributions"][language]],
-                [REG_TEXT["btn_reports"][language]],
-                [REG_TEXT["btn_settings"][language]],
-                [REG_TEXT["btn_switch_org"][language]]
-            ],
-            resize_keyboard=True
-        )
-
-        text = (
-            f"🏢 *{organization['name']}*\n\n"
-            f"{tr_lang(language, 'admin_role_label')}\n\n"
-            f"{tr_lang(language, 'admin_dashboard_prompt')}"
-        )
-
-    else:
-
-        keyboard = ReplyKeyboardMarkup(
-            [
-                [REG_TEXT["btn_my_contributions"][language]],
-                [REG_TEXT["btn_outstanding"][language]],
-                [REG_TEXT["btn_my_history"][language]],
-                [REG_TEXT["btn_switch_org"][language]]
-            ],
-            resize_keyboard=True
-        )
-
-        text = (
-            f"🏢 *{organization['name']}*\n\n"
-            f"{tr_lang(language, 'member_role_label')}\n\n"
-            f"{tr_lang(language, 'member_dashboard_prompt')}"
-        )
-
-    return text, keyboard
-
-
-async def send_organization_dashboard_to_chat(bot, chat_id, language, organization, admin):
-    """Redraw the organization dashboard for a chat we don't have a
-    fresh `update` for — used when a user switches language via
-    /language while already inside an organization."""
-    text, keyboard = org_dashboard_content(language, organization, admin)
-    await bot.send_message(
-        chat_id=chat_id,
-        text=text,
-        reply_markup=keyboard,
-        parse_mode="Markdown"
-    )
-
-
 async def show_organization_dashboard(
     update,
     context,
@@ -1467,7 +904,6 @@ async def show_organization_dashboard(
 ):
 
     member = get_current_member(update)
-    language = get_user_language(update.effective_user.id)
 
     if not organization:
 
@@ -1479,8 +915,8 @@ async def show_organization_dashboard(
 
     if not organization:
 
-        await update.message.reply_text(
-            tr(update, "org_not_found")
+        await update.effective_message.reply_text(
+            "Organization not found."
         )
 
         return ConversationHandler.END
@@ -1494,385 +930,56 @@ async def show_organization_dashboard(
         "is_admin"
     ] = admin
 
-    context.user_data["current_screen"] = ("org_dashboard", organization["id"])
+    if admin:
 
-    text, keyboard = org_dashboard_content(language, organization, admin)
+        keyboard = ReplyKeyboardMarkup(
+            [
+                ["➕ Create Contribution"],
+                ["👥 Members"],
+                ["💰 Contributions"],
+                ["📊 Reports"],
+                ["⚙️ Settings"],
+                ["🔄 Switch Organization"]
+            ],
+            resize_keyboard=True
+        )
 
-    await update.message.reply_text(
-        text,
-        reply_markup=keyboard,
-        parse_mode="Markdown"
-    )
+        description = organization["description"] if "description" in organization.keys() else ""
+        description_text = f"\n📝 {description}" if description else ""
+
+        await update.effective_message.reply_text(
+            f"🏢 *{organization['name']}*{description_text}\n\n"
+            "👑 Organization Administrator\n\n"
+            "What would you like to manage?",
+            reply_markup=keyboard,
+            parse_mode="Markdown"
+        )
+
+    else:
+
+        keyboard = ReplyKeyboardMarkup(
+            [
+                ["💰 My Contributions"],
+                ["📅 Outstanding"],
+                ["📊 My History"],
+                ["🔄 Switch Organization"]
+            ],
+            resize_keyboard=True
+        )
+
+        description = organization["description"] if "description" in organization.keys() else ""
+        description_text = f"\n📝 {description}" if description else ""
+
+        await update.effective_message.reply_text(
+            f"🏢 *{organization['name']}*{description_text}\n\n"
+            "👤 Organization Member\n\n"
+            "What would you like to view?",
+            reply_markup=keyboard,
+            parse_mode="Markdown"
+        )
 
     return ORG_MENU
 
-
-# ============================================================
-# ORGANIZATION SETTINGS
-# ============================================================
-
-def settings_menu_keyboard(language):
-    return ReplyKeyboardMarkup(
-        [
-            [REG_TEXT["btn_rename_org"][language]],
-            [REG_TEXT["btn_invite_code"][language]],
-            [REG_TEXT["btn_manage_schemes"][language]],
-            [REG_TEXT["btn_remove_member"][language]],
-            [REG_TEXT["btn_delete_org"][language]],
-            [REG_TEXT["btn_back_to_dashboard"][language]]
-        ],
-        resize_keyboard=True
-    )
-
-
-async def show_settings_menu(update, context, organization):
-    language = get_user_language(update.effective_user.id)
-
-    context.user_data["organization_id"] = organization["id"]
-    context.user_data["current_screen"] = ("org_dashboard", organization["id"])
-
-    await update.message.reply_text(
-        tr(update, "settings_menu_title", org=organization["name"]),
-        reply_markup=settings_menu_keyboard(language),
-        parse_mode="Markdown"
-    )
-
-    return SETTINGS_MENU
-
-
-async def settings_menu_action(update, context):
-    choice = update.message.text.strip()
-
-    organization_id = context.user_data.get("organization_id")
-    member = get_current_member(update)
-    organization = get_organization_by_id(organization_id)
-
-    if not organization:
-        await update.message.reply_text(tr(update, "org_not_found"))
-        return ConversationHandler.END
-
-    if not is_admin(member, organization):
-        await update.message.reply_text(tr(update, "admin_only"))
-        return ORG_MENU
-
-    # --------------------------------------------------------
-    # BACK TO DASHBOARD
-    # --------------------------------------------------------
-
-    if match_choice(update, "btn_back_to_dashboard", choice):
-
-        return await show_organization_dashboard(
-            update,
-            context,
-            organization
-        )
-
-    # --------------------------------------------------------
-    # RENAME
-    # --------------------------------------------------------
-
-    if match_choice(update, "btn_rename_org", choice):
-
-        await update.message.reply_text(
-            tr(update, "rename_prompt"),
-            reply_markup=ReplyKeyboardRemove(),
-            parse_mode="Markdown"
-        )
-
-        return SETTINGS_RENAME
-
-    # --------------------------------------------------------
-    # INVITE CODE
-    # --------------------------------------------------------
-
-    if match_choice(update, "btn_invite_code", choice):
-
-        language = get_user_language(update.effective_user.id)
-
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    tr(update, "btn_regenerate_code"),
-                    callback_data=f"settings_regen:{organization['id']}"
-                )
-            ]
-        ])
-
-        await update.message.reply_text(
-            tr(update, "invite_code_display", code=organization["invite_code"]),
-            reply_markup=keyboard,
-            parse_mode="Markdown"
-        )
-
-        return SETTINGS_MENU
-
-    # --------------------------------------------------------
-    # MANAGE SCHEMES
-    # --------------------------------------------------------
-
-    if match_choice(update, "btn_manage_schemes", choice):
-
-        schemes = get_organization_schemes_all(organization_id)
-
-        if not schemes:
-            await update.message.reply_text(tr(update, "no_schemes"))
-            return SETTINGS_MENU
-
-        keyboard = []
-
-        for scheme in schemes:
-            status_label = tr(
-                update,
-                "scheme_active_label" if scheme["active"] else "scheme_inactive_label"
-            )
-            keyboard.append([
-                InlineKeyboardButton(
-                    f"{status_label} · {scheme['name']} (₦{scheme['amount']:,.2f})",
-                    callback_data=f"scheme_toggle:{scheme['id']}"
-                )
-            ])
-
-        await update.message.reply_text(
-            tr(update, "schemes_manage_title", org=organization["name"]),
-            reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode="Markdown"
-        )
-
-        return SETTINGS_MENU
-
-    # --------------------------------------------------------
-    # REMOVE MEMBER
-    # --------------------------------------------------------
-
-    if match_choice(update, "btn_remove_member", choice):
-
-        members = get_organization_members(organization_id)
-        removable = [m for m in members if m["id"] != member["id"]]
-
-        if not removable:
-            await update.message.reply_text(tr(update, "no_removable_members"))
-            return SETTINGS_MENU
-
-        keyboard = [
-            [
-                InlineKeyboardButton(
-                    f"👤 {m['full_name']}",
-                    callback_data=f"remove_member:{m['id']}"
-                )
-            ]
-            for m in removable
-        ]
-
-        await update.message.reply_text(
-            tr(update, "remove_member_title", org=organization["name"]),
-            reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode="Markdown"
-        )
-
-        return SETTINGS_MENU
-
-    # --------------------------------------------------------
-    # DELETE ORGANIZATION
-    # --------------------------------------------------------
-
-    if match_choice(update, "btn_delete_org", choice):
-
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    tr(update, "btn_delete_confirm"),
-                    callback_data=f"delete_org_confirm:{organization['id']}"
-                ),
-                InlineKeyboardButton(
-                    tr(update, "btn_delete_cancel"),
-                    callback_data="delete_org_cancel"
-                )
-            ]
-        ])
-
-        await update.message.reply_text(
-            tr(update, "delete_org_confirm_prompt", org=organization["name"]),
-            reply_markup=keyboard,
-            parse_mode="Markdown"
-        )
-
-        return SETTINGS_MENU
-
-    await update.message.reply_text(tr(update, "choose_menu"))
-
-    return SETTINGS_MENU
-
-
-async def get_org_rename(update, context):
-    new_name = update.message.text.strip()
-
-    if len(new_name) < 3:
-        await update.message.reply_text(tr(update, "invalid_org_name"))
-        return SETTINGS_RENAME
-
-    organization_id = context.user_data.get("organization_id")
-    member = get_current_member(update)
-    organization = get_organization_by_id(organization_id)
-
-    if not organization:
-        await update.message.reply_text(tr(update, "org_not_found"))
-        return ConversationHandler.END
-
-    if not is_admin(member, organization):
-        await update.message.reply_text(tr(update, "admin_only"))
-        return ORG_MENU
-
-    rename_organization(organization_id, new_name)
-    organization = get_organization_by_id(organization_id)
-
-    await update.message.reply_text(
-        tr(update, "org_renamed", name=new_name),
-        parse_mode="Markdown"
-    )
-
-    return await show_settings_menu(update, context, organization)
-
-
-async def settings_regen_callback(update, context):
-    query = update.callback_query
-    await query.answer()
-
-    organization_id = int(query.data.split(":")[1])
-    member = get_current_member(update)
-    organization = get_organization_by_id(organization_id)
-    language = get_user_language(update.effective_user.id)
-
-    if not organization or not is_admin(member, organization):
-        await query.message.reply_text(tr_lang(language, "admin_only"))
-        return
-
-    while True:
-        new_code = "CH-" + secrets.token_hex(3).upper()
-        if not get_organization_by_invite_code(new_code):
-            break
-
-    update_invite_code(organization_id, new_code)
-
-    await query.edit_message_text(
-        tr_lang(language, "invite_code_regenerated", code=new_code),
-        parse_mode="Markdown"
-    )
-
-
-async def scheme_toggle_callback(update, context):
-    query = update.callback_query
-    await query.answer()
-
-    scheme_id = int(query.data.split(":")[1])
-    member = get_current_member(update)
-    language = get_user_language(update.effective_user.id)
-
-    organization_id = context.user_data.get("organization_id")
-    organization = get_organization_by_id(organization_id)
-
-    if not organization or not is_admin(member, organization):
-        await query.message.reply_text(tr_lang(language, "admin_only"))
-        return
-
-    new_active = toggle_scheme_active(scheme_id)
-
-    if new_active is None:
-        await query.message.reply_text(tr_lang(language, "org_not_found"))
-        return
-
-    schemes = get_organization_schemes_all(organization_id)
-    toggled = next((s for s in schemes if s["id"] == scheme_id), None)
-    scheme_name = toggled["name"] if toggled else ""
-
-    key = "scheme_toggled_activated" if new_active else "scheme_toggled_deactivated"
-
-    await query.message.reply_text(
-        tr_lang(language, key, name=scheme_name),
-        parse_mode="Markdown"
-    )
-
-    # Redraw the list so the status label reflects the change.
-    keyboard = []
-    for s in schemes:
-        status_label = tr_lang(
-            language,
-            "scheme_active_label" if s["active"] else "scheme_inactive_label"
-        )
-        keyboard.append([
-            InlineKeyboardButton(
-                f"{status_label} · {s['name']} (₦{s['amount']:,.2f})",
-                callback_data=f"scheme_toggle:{s['id']}"
-            )
-        ])
-
-    try:
-        await query.edit_message_reply_markup(
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
-    except Exception:
-        pass
-
-
-async def remove_member_callback(update, context):
-    query = update.callback_query
-    await query.answer()
-
-    target_member_id = int(query.data.split(":")[1])
-    admin_member = get_current_member(update)
-    language = get_user_language(update.effective_user.id)
-
-    organization_id = context.user_data.get("organization_id")
-    organization = get_organization_by_id(organization_id)
-
-    if not organization or not is_admin(admin_member, organization):
-        await query.message.reply_text(tr_lang(language, "admin_only"))
-        return
-
-    if target_member_id == admin_member["id"]:
-        await query.message.reply_text(tr_lang(language, "cannot_remove_self"))
-        return
-
-    target = get_member_by_id(target_member_id)
-    target_name = target["full_name"] if target else ""
-
-    remove_member_from_organization(organization_id, target_member_id)
-
-    await query.message.reply_text(
-        tr_lang(language, "member_removed", name=target_name),
-        parse_mode="Markdown"
-    )
-
-
-async def delete_org_callback(update, context):
-    query = update.callback_query
-    await query.answer()
-
-    language = get_user_language(update.effective_user.id)
-
-    if query.data == "delete_org_cancel":
-        await query.edit_message_text(tr_lang(language, "delete_cancelled"))
-        return
-
-    organization_id = int(query.data.split(":")[1])
-    member = get_current_member(update)
-    organization = get_organization_by_id(organization_id)
-
-    if not organization or not is_admin(member, organization):
-        await query.message.reply_text(tr_lang(language, "admin_only"))
-        return
-
-    org_name = organization["name"]
-    delete_organization(organization_id)
-
-    await query.edit_message_text(
-        tr_lang(language, "org_deleted", org=org_name),
-        parse_mode="Markdown"
-    )
-
-    context.user_data["organization_id"] = None
-    context.user_data["current_screen"] = ("main_menu", None)
-
-    await send_main_menu_to_chat(context.bot, update.effective_chat.id, language)
 
 
 # ============================================================
@@ -1938,16 +1045,11 @@ async def show_member_profile(update, context):
     await query.answer()
 
     organization_id = context.user_data.get("organization_id")
-    language = get_user_language(update.effective_user.id)
 
     try:
         member_id = int(query.data.split(":")[1])
     except (IndexError, ValueError):
-        await query.edit_message_text(tr_lang(language, "invalid_member"))
-        return
-
-    if not organization_id:
-        await query.edit_message_text(tr_lang(language, "org_not_found"))
+        await query.edit_message_text("❌ Invalid member.")
         return
 
     connection = get_connection()
@@ -1967,7 +1069,7 @@ async def show_member_profile(update, context):
     connection.close()
 
     if not member_item:
-        await query.edit_message_text(tr_lang(language, "member_not_found"))
+        await query.edit_message_text("❌ Member not found.")
         return
 
     total, paid, missed, pending, rate = get_member_stats(
@@ -1980,48 +1082,45 @@ async def show_member_profile(update, context):
         organization_id
     )
 
-    language = get_user_language(update.effective_user.id)
-
-    message = tr_lang(
-        language,
-        "member_profile_header",
-        name=member_item["full_name"],
-        total=total,
-        paid=paid,
-        pending=pending,
-        missed=missed,
-        rate=f"{rate:.1f}"
+    message = (
+        f"👤 *{member_item['full_name']}*\n\n"
+        "📊 *Contribution Overview*\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"Total records: {total}\n"
+        f"🟢 Paid: {paid}\n"
+        f"🟡 Pending: {pending}\n"
+        f"🔴 Missed: {missed}\n"
+        f"📈 Payment rate: {rate:.1f}%\n\n"
     )
 
     if rows:
-        message += tr_lang(language, "recent_contributions_header")
-
-        status_keys = {
-            "paid": "status_paid",
-            "missed": "status_missed",
-            "payment_submitted": "status_submitted",
-        }
+        message += "📋 *Recent Contributions*\n"
+        message += "━━━━━━━━━━━━━━━━━━\n"
 
         for row in rows:
-            label = tr_lang(
-                language,
-                status_keys.get(row["status"], "status_pending")
-            )
+            if row["status"] == "paid":
+                icon, label = "🟢", "Paid"
+            elif row["status"] == "missed":
+                icon, label = "🔴", "Missed"
+            elif row["status"] == "payment_submitted":
+                icon, label = "🔵", "Submitted"
+            else:
+                icon, label = "🟡", "Pending"
 
             message += (
-                f"{row['scheme_name']} — "
+                f"{icon} {row['scheme_name']} — "
                 f"₦{row['amount']:,.2f}\n"
                 f"   {row['due_date']} · {label}\n"
             )
     else:
-        message += tr_lang(language, "no_contribution_records")
+        message += "No contribution records yet."
 
     await query.edit_message_text(
         message,
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton(
-                tr_lang(language, "back_to_members"),
+                "⬅️ Back to Members",
                 callback_data="members_back"
             )]
         ])
@@ -2040,14 +1139,10 @@ async def member_management_callback(update, context):
 
         organization_id = context.user_data.get("organization_id")
         organization = get_organization_by_id(organization_id)
-        language = get_user_language(update.effective_user.id)
-
-        if not organization:
-            await query.edit_message_text(tr_lang(language, "org_not_found"))
-            return
 
         await query.edit_message_text(
-            tr_lang(language, "members_title", org=organization["name"]),
+            f"👥 *Members — {organization['name']}*\n\n"
+            "Use the buttons in the Telegram menu to continue.",
             parse_mode="Markdown"
         )
 
@@ -2074,28 +1169,22 @@ async def organization_menu_action(
         organization_id
     )
 
-    language = get_user_language(update.effective_user.id)
-
     # --------------------------------------------------------
     # SWITCH
     # --------------------------------------------------------
 
-    if match_choice(update, "btn_switch_org", choice):
+    if choice == "🔄 Switch Organization":
 
         return await show_organizations(
             update,
             context
         )
 
-    if not organization:
-        await update.message.reply_text(tr(update, "org_not_found"))
-        return ConversationHandler.END
-
     # ========================================================
     # ADMIN — CREATE CONTRIBUTION
     # ========================================================
 
-    if match_choice(update, "btn_create_contribution", choice):
+    if choice == "➕ Create Contribution":
 
         if not is_admin(
             member,
@@ -2103,13 +1192,16 @@ async def organization_menu_action(
         ):
 
             await update.message.reply_text(
-                tr(update, "admin_only")
+                "❌ Only the administrator can do this."
             )
 
             return ORG_MENU
 
         await update.message.reply_text(
-            tr(update, "create_contribution_prompt"),
+            "➕ *Create Contribution*\n\n"
+            "What should this contribution be called?\n\n"
+            "Example:\n"
+            "Weekly Welfare",
             parse_mode="Markdown"
         )
 
@@ -2119,7 +1211,7 @@ async def organization_menu_action(
     # ADMIN — MEMBERS
     # ========================================================
 
-    if match_choice(update, "btn_members", choice):
+    if choice == "👥 Members":
 
         members = get_organization_members(
             organization_id
@@ -2127,8 +1219,8 @@ async def organization_menu_action(
 
         if not members:
             await update.message.reply_text(
-                f"{tr(update, 'members_title', org=organization['name'])}\n\n"
-                f"{tr(update, 'no_members')}",
+                f"👥 *Members — {organization['name']}*\n\n"
+                "No members have joined yet.",
                 parse_mode="Markdown"
             )
             return ORG_MENU
@@ -2158,8 +1250,13 @@ async def organization_menu_action(
             ])
 
         await update.message.reply_text(
-            f"{tr(update, 'members_title', org=organization['name'])}\n\n"
-            f"{tr(update, 'members_summary', count=len(members))}",
+            f"👥 *Members — {organization['name']}*\n\n"
+            f"Total members: *{len(members)}*\n\n"
+            "🟢 No outstanding issue\n"
+            "🟡 Pending\n"
+            "🔴 Has missed contribution\n"
+            "⚪ No contribution record yet\n\n"
+            "Tap a member to view their details.",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard)
         )
@@ -2170,7 +1267,7 @@ async def organization_menu_action(
     # ADMIN — CONTRIBUTIONS
     # ========================================================
 
-    if match_choice(update, "btn_contributions", choice):
+    if choice == "💰 Contributions":
 
         submissions = get_pending_payment_submissions(
             organization_id
@@ -2179,7 +1276,9 @@ async def organization_menu_action(
         if not submissions:
 
             await update.message.reply_text(
-                tr(update, "payment_submissions_title"),
+                "💰 *Payment Submissions*\n\n"
+                "There are no payments waiting "
+                "for verification.",
                 parse_mode="Markdown"
             )
 
@@ -2190,13 +1289,13 @@ async def organization_menu_action(
             keyboard = InlineKeyboardMarkup([
                 [
                     InlineKeyboardButton(
-                        tr(update, "btn_confirm"),
+                        "✅ Confirm",
                         callback_data=(
                             f"confirm:{submission['id']}"
                         )
                     ),
                     InlineKeyboardButton(
-                        tr(update, "btn_reject"),
+                        "❌ Reject",
                         callback_data=(
                             f"reject:{submission['id']}"
                         )
@@ -2205,16 +1304,14 @@ async def organization_menu_action(
             ])
 
             await update.message.reply_text(
-                tr(
-                    update,
-                    "submission_detail",
-                    name=submission["full_name"],
-                    scheme=submission["scheme_name"],
-                    amount=f"{submission['amount']:,.2f}",
-                    due_date=submission["due_date"],
-                    method=submission["payment_method"],
-                    reference=submission["payment_reference"]
-                ),
+                f"💰 *Payment Submission*\n\n"
+                f"👤 {submission['full_name']}\n"
+                f"📝 {submission['scheme_name']}\n"
+                f"💵 ₦{submission['amount']:,.2f}\n"
+                f"📅 Due: {submission['due_date']}\n"
+                f"💳 Method: {submission['payment_method']}\n"
+                f"🔖 Reference: "
+                f"{submission['payment_reference']}",
                 reply_markup=keyboard,
                 parse_mode="Markdown"
             )
@@ -2225,10 +1322,12 @@ async def organization_menu_action(
     # ADMIN — REPORTS
     # ========================================================
 
-    if match_choice(update, "btn_reports", choice):
+    if choice == "📊 Reports":
 
         await update.message.reply_text(
-            tr(update, "reports_placeholder"),
+            "📊 *Reports*\n\n"
+            "Full contribution reports will be added "
+            "in the next stage.",
             parse_mode="Markdown"
         )
 
@@ -2238,30 +1337,21 @@ async def organization_menu_action(
     # ADMIN — SETTINGS
     # ========================================================
 
-    if match_choice(update, "btn_settings", choice):
+    if choice == "⚙️ Settings":
 
-        if not is_admin(
-            member,
-            organization
-        ):
-
-            await update.message.reply_text(
-                tr(update, "admin_only")
-            )
-
-            return ORG_MENU
-
-        return await show_settings_menu(
-            update,
-            context,
-            organization
+        await update.message.reply_text(
+            "⚙️ *Organization Settings*\n\n"
+            "Settings will be added later.",
+            parse_mode="Markdown"
         )
+
+        return ORG_MENU
 
     # ========================================================
     # MEMBER — OUTSTANDING
     # ========================================================
 
-    if match_choice(update, "btn_outstanding", choice):
+    if choice == "📅 Outstanding":
 
         return await show_member_obligations(
             update,
@@ -2273,7 +1363,7 @@ async def organization_menu_action(
     # MEMBER — MY CONTRIBUTIONS
     # ========================================================
 
-    if match_choice(update, "btn_my_contributions", choice):
+    if choice == "💰 My Contributions":
 
         return await show_member_obligations(
             update,
@@ -2285,7 +1375,7 @@ async def organization_menu_action(
     # MEMBER — HISTORY
     # ========================================================
 
-    if match_choice(update, "btn_my_history", choice):
+    if choice == "📊 My History":
 
         contributions = get_member_contributions(
             member["id"]
@@ -2294,19 +1384,20 @@ async def organization_menu_action(
         if not contributions:
 
             await update.message.reply_text(
-                tr(update, "no_contribution_records")
+                "📊 *My History*\n\n"
+                "You don't have any confirmed "
+                "contributions yet.",
+                parse_mode="Markdown"
             )
 
             return ORG_MENU
 
-        message = ""
-
-        status_label = tr(update, "status_paid")
+        message = "📊 *My Contribution History*\n\n"
 
         for contribution in contributions:
 
             message += (
-                f"{status_label} {contribution['scheme_name']}\n"
+                f"🟢 {contribution['scheme_name']}\n"
                 f"₦{contribution['amount']:,.2f}\n"
                 f"{contribution['contribution_date']}\n\n"
             )
@@ -2319,7 +1410,7 @@ async def organization_menu_action(
         return ORG_MENU
 
     await update.message.reply_text(
-        tr(update, "choose_menu")
+        "Please choose an option from the menu."
     )
 
     return ORG_MENU
@@ -2359,32 +1450,31 @@ async def show_member_obligations(
     if not obligations:
 
         await update.message.reply_text(
-            tr(update, "no_obligations")
+            "🎉 You have no contribution obligations "
+            "to display."
         )
 
         return ORG_MENU
 
-    status_keys = {
-        "pending": "status_pending",
-        "payment_submitted": "status_payment_submitted_full",
-        "paid": "status_paid",
-        "missed": "status_missed"
-    }
-
     for obligation in obligations:
 
-        status = tr(
-            update,
-            status_keys.get(obligation["status"], "status_pending")
+        status_display = {
+            "pending": "🟡 Pending",
+            "payment_submitted": "🔵 Payment Submitted",
+            "paid": "🟢 Paid",
+            "missed": "🔴 Missed"
+        }
+
+        status = status_display.get(
+            obligation["status"],
+            obligation["status"]
         )
 
-        message = tr(
-            update,
-            "obligation_card",
-            scheme=obligation["scheme_name"],
-            amount=f"{obligation['amount']:,.2f}",
-            due_date=obligation["due_date"],
-            status=status
+        message = (
+            f"📝 *{obligation['scheme_name']}*\n\n"
+            f"💵 Amount: ₦{obligation['amount']:,.2f}\n"
+            f"📅 Due: {obligation['due_date']}\n"
+            f"📌 Status: {status}\n"
         )
 
         keyboard = None
@@ -2394,7 +1484,7 @@ async def show_member_obligations(
             keyboard = InlineKeyboardMarkup([
                 [
                     InlineKeyboardButton(
-                        tr(update, "btn_i_paid"),
+                        "✅ I Paid",
                         callback_data=(
                             f"pay:{obligation['id']}"
                         )
@@ -2441,7 +1531,7 @@ async def payment_button(
     if not obligation:
 
         await query.message.reply_text(
-            tr(update, "obligation_not_found")
+            "❌ Contribution obligation not found."
         )
 
         return
@@ -2453,7 +1543,7 @@ async def payment_button(
     if obligation["member_id"] != member["id"]:
 
         await query.message.reply_text(
-            tr(update, "not_your_obligation")
+            "❌ This contribution does not belong to you."
         )
 
         return
@@ -2462,20 +1552,18 @@ async def payment_button(
         "payment_obligation_id"
     ] = obligation_id
 
-    language = get_user_language(update.effective_user.id)
-
     keyboard = ReplyKeyboardMarkup(
         [
-            [REG_TEXT["pay_cash"][language]],
-            [REG_TEXT["pay_bank"][language]],
-            [REG_TEXT["pay_other"][language]]
+            ["💵 Cash"],
+            ["🏦 Bank Transfer"],
+            ["📱 Other"]
         ],
         resize_keyboard=True,
         one_time_keyboard=True
     )
 
     await query.message.reply_text(
-        tr(update, "payment_method_question"),
+        "💳 *How did you make this payment?*",
         reply_markup=keyboard,
         parse_mode="Markdown"
     )
@@ -2491,18 +1579,17 @@ async def get_payment_method(
 ):
 
     method = update.message.text.strip()
-    language = get_user_language(update.effective_user.id)
 
     valid_methods = [
-        REG_TEXT["pay_cash"][language],
-        REG_TEXT["pay_bank"][language],
-        REG_TEXT["pay_other"][language]
+        "💵 Cash",
+        "🏦 Bank Transfer",
+        "📱 Other"
     ]
 
     if method not in valid_methods:
 
         await update.message.reply_text(
-            tr(update, "invalid_payment_method")
+            "Please choose a payment method."
         )
 
         return PAYMENT_METHOD
@@ -2512,7 +1599,11 @@ async def get_payment_method(
     ] = method
 
     await update.message.reply_text(
-        tr(update, "payment_reference_prompt"),
+        "🔖 *Payment Reference*\n\n"
+        "Enter a payment reference, receipt number, "
+        "or short description.\n\n"
+        "If you paid by cash, you can type:\n"
+        "`Cash payment`",
         parse_mode="Markdown"
     )
 
@@ -2541,7 +1632,8 @@ async def get_payment_reference(
     if not obligation_id or not method:
 
         await update.message.reply_text(
-            tr(update, "payment_flow_error")
+            "Something went wrong. "
+            "Please try again."
         )
 
         return ORG_MENU
@@ -2555,13 +1647,17 @@ async def get_payment_reference(
     if not updated:
 
         await update.message.reply_text(
-            tr(update, "payment_already_submitted")
+            "⚠️ This payment has already been "
+            "submitted or processed."
         )
 
         return ORG_MENU
 
     await update.message.reply_text(
-        tr(update, "payment_submitted_success"),
+        "🔵 *Payment submitted!*\n\n"
+        "Your payment has been sent to the "
+        "organization administrator for verification.\n\n"
+        "You'll see it as *Paid* once it is confirmed.",
         reply_markup=ReplyKeyboardRemove(),
         parse_mode="Markdown"
     )
@@ -2593,6 +1689,35 @@ async def create_new_organization(update, context):
         )
         return ORG_NAME
 
+    context.user_data["organization_name"] = name
+
+    await update.message.reply_text(
+        tr(update, "org_description_prompt"),
+        parse_mode="Markdown"
+    )
+
+    return ORG_DESCRIPTION
+
+
+async def create_organization_with_description(update, context):
+    description = update.message.text.strip()
+
+    if len(description) > 500:
+        await update.message.reply_text(
+            tr(update, "invalid_org_description")
+        )
+        return ORG_DESCRIPTION
+
+    if description.lower() == "skip":
+        description = ""
+
+    name = context.user_data.get("organization_name")
+    if not name:
+        await update.message.reply_text(
+            tr(update, "create_error")
+        )
+        return MAIN_MENU
+
     member = get_current_member(update)
 
     while True:
@@ -2604,7 +1729,8 @@ async def create_new_organization(update, context):
         organization_id = create_organization(
             name,
             invite_code,
-            member["id"]
+            member["id"],
+            description
         )
 
         add_member_to_organization(
@@ -2614,11 +1740,47 @@ async def create_new_organization(update, context):
 
         organization = get_organization_by_id(organization_id)
         context.user_data["organization_id"] = organization_id
+        context.user_data.pop("organization_name", None)
+
+        invite_link = await get_invite_link(
+            context,
+            invite_code
+        )
+        share_url = get_invite_share_url(
+            invite_link,
+            name
+        )
+        language = get_user_language(update.effective_user.id)
+
+        invite_keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    REG_TEXT["invite_link_share"][language],
+                    url=share_url
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "🔗 Open Invite Link",
+                    url=invite_link
+                )
+            ]
+        ])
+
+        description_text = ""
+        if description:
+            description_text = f"\n\n📝 *Description:*\n{description}"
 
         await update.message.reply_text(
-            tr(update, "created", name=name, code=invite_code),
-            reply_markup=ReplyKeyboardRemove(),
-            parse_mode="Markdown"
+            tr(update, "created", name=name, code=invite_code)
+            + description_text
+            + "\n\n"
+            + tr(update, "invite_link_title")
+            + "\n\n"
+            + tr(update, "invite_link_created")
+            + f"\n\n`{invite_link}`",
+            reply_markup=invite_keyboard,
+            parse_mode="Markdown",
         )
 
         return await show_organization_dashboard(
@@ -2632,7 +1794,7 @@ async def create_new_organization(update, context):
         await update.message.reply_text(
             tr(update, "create_error")
         )
-        return ORG_NAME
+        return ORG_DESCRIPTION
 
 # ============================================================
 # JOIN ORGANIZATION
@@ -2650,32 +1812,55 @@ async def join_organization(update, context):
         )
         return JOIN_CODE
 
-    member = get_current_member(update)
-
-    add_member_to_organization(
-        organization["id"],
-        member["id"]
+    return await complete_organization_join(
+        update,
+        context,
+        organization
     )
 
-    schemes = get_contribution_schemes(
-        organization["id"]
-    )
 
-    for scheme in schemes:
-        create_obligations_for_scheme_for_member(
-            scheme["id"],
-            member["id"]
+async def invite_link_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+
+    language = get_user_language(update.effective_user.id)
+
+    if query.data == "orgjoin_cancel":
+        context.user_data.pop("pending_invite_code", None)
+        await query.edit_message_text(
+            REG_TEXT["invite_cancelled"][language]
         )
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=REG_TEXT["main_menu_title"][language],
+            reply_markup=localized_main_keyboard(update),
+            parse_mode="Markdown"
+        )
+        return
 
-    context.user_data["organization_id"] = organization["id"]
+    organization_id = int(query.data.split(":", 1)[1])
+    organization = get_organization_by_id(organization_id)
 
-    await update.message.reply_text(
-        tr(update, "joined", name=organization["name"]),
-        reply_markup=ReplyKeyboardRemove(),
+    if not organization:
+        await query.edit_message_text(
+            REG_TEXT["invite_invalid"][language]
+        )
+        return
+
+    member = get_current_member(update)
+    if not member:
+        await query.edit_message_text(
+            tr(update, "account_missing")
+        )
+        return
+
+    await query.edit_message_text(
+        f"{REG_TEXT['invite_join_title'][language]}\n\n"
+        f"Joining *{organization['name']}*...",
         parse_mode="Markdown"
     )
 
-    return await show_organization_dashboard(
+    await complete_organization_join(
         update,
         context,
         organization
@@ -2695,7 +1880,7 @@ async def get_scheme_name(
     if len(name) < 2:
 
         await update.message.reply_text(
-            tr(update, "invalid_scheme_name")
+            "Please enter a valid contribution name."
         )
 
         return SCHEME_NAME
@@ -2705,7 +1890,9 @@ async def get_scheme_name(
     ] = name
 
     await update.message.reply_text(
-        tr(update, "scheme_amount_prompt"),
+        "💰 How much should members contribute?\n\n"
+        "Example:\n"
+        "`500`",
         parse_mode="Markdown"
     )
 
@@ -2735,7 +1922,7 @@ async def get_scheme_amount(
     except ValueError:
 
         await update.message.reply_text(
-            tr(update, "invalid_amount")
+            "Please enter a valid amount."
         )
 
         return SCHEME_AMOUNT
@@ -2744,20 +1931,19 @@ async def get_scheme_amount(
         "scheme_amount"
     ] = amount
 
-    language = get_user_language(update.effective_user.id)
-
     keyboard = ReplyKeyboardMarkup(
         [
-            [REG_TEXT["freq_weekly"][language]],
-            [REG_TEXT["freq_monthly"][language]],
-            [REG_TEXT["freq_onetime"][language]]
+            ["📅 Weekly"],
+            ["🗓️ Monthly"],
+            ["1️⃣ One-time"]
         ],
         resize_keyboard=True,
         one_time_keyboard=True
     )
 
     await update.message.reply_text(
-        tr(update, "scheme_frequency_prompt", amount=f"{amount:,.2f}"),
+        f"💵 Amount: ₦{amount:,.2f}\n\n"
+        "How often should members contribute?",
         reply_markup=keyboard
     )
 
@@ -2774,18 +1960,17 @@ async def get_scheme_frequency(
 ):
 
     choice = update.message.text.strip()
-    language = get_user_language(update.effective_user.id)
 
     frequencies = {
-        REG_TEXT["freq_weekly"][language]: "weekly",
-        REG_TEXT["freq_monthly"][language]: "monthly",
-        REG_TEXT["freq_onetime"][language]: "one-time"
+        "📅 Weekly": "weekly",
+        "🗓️ Monthly": "monthly",
+        "1️⃣ One-time": "one-time"
     }
 
     if choice not in frequencies:
 
         await update.message.reply_text(
-            tr(update, "invalid_frequency")
+            "Please select Weekly, Monthly or One-time."
         )
 
         return SCHEME_FREQUENCY
@@ -2798,10 +1983,19 @@ async def get_scheme_frequency(
 
     if frequency == "weekly":
 
-        keyboard = weekday_keyboard(language)
+        keyboard = ReplyKeyboardMarkup(
+            [
+                ["Monday", "Tuesday"],
+                ["Wednesday", "Thursday"],
+                ["Friday", "Saturday"],
+                ["Sunday"]
+            ],
+            resize_keyboard=True,
+            one_time_keyboard=True
+        )
 
         await update.message.reply_text(
-            tr(update, "weekly_due_prompt"),
+            "Which day is the contribution due?",
             reply_markup=keyboard
         )
 
@@ -2810,7 +2004,9 @@ async def get_scheme_frequency(
     if frequency == "monthly":
 
         await update.message.reply_text(
-            tr(update, "monthly_due_prompt"),
+            "Which day of the month is it due?\n\n"
+            "Enter a number from 1 to 31.\n\n"
+            "Example: `25`",
             parse_mode="Markdown"
         )
 
@@ -2836,7 +2032,6 @@ async def get_scheme_due_day(
 ):
 
     value = update.message.text.strip()
-    language = get_user_language(update.effective_user.id)
 
     frequency = context.user_data.get(
         "scheme_frequency"
@@ -2844,19 +2039,23 @@ async def get_scheme_due_day(
 
     if frequency == "weekly":
 
-        canonical_day = weekday_label_to_en(language, value)
+        days = [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday"
+        ]
 
-        if canonical_day is None:
+        if value not in days:
 
             await update.message.reply_text(
-                tr(update, "invalid_day")
+                "Please select a valid day."
             )
 
             return SCHEME_DUE_DAY
-
-        # Store the canonical English day name regardless of the
-        # admin's display language, so it's consistent in the database.
-        value = canonical_day
 
     elif frequency == "monthly":
 
@@ -2872,7 +2071,7 @@ async def get_scheme_due_day(
         except ValueError:
 
             await update.message.reply_text(
-                tr(update, "invalid_month_day")
+                "Please enter a number between 1 and 31."
             )
 
             return SCHEME_DUE_DAY
@@ -2906,21 +2105,14 @@ async def save_contribution_scheme(
         organization_id
     )
 
-    if not organization:
-
-        await update.message.reply_text(
-            tr(update, "org_not_found")
-        )
-
-        return ConversationHandler.END
-
     if not is_admin(
         member,
         organization
     ):
 
         await update.message.reply_text(
-            tr(update, "admin_only")
+            "❌ Only the administrator can create "
+            "contribution schemes."
         )
 
         return ORG_MENU
@@ -2959,29 +2151,16 @@ async def save_contribution_scheme(
             )
         )
 
-        language = get_user_language(update.effective_user.id)
-
-        frequency_label = {
-            "weekly": REG_TEXT["freq_weekly"],
-            "monthly": REG_TEXT["freq_monthly"],
-            "one-time": REG_TEXT["freq_onetime"],
-        }.get(frequency, {}).get(language, frequency.title())
-
-        due_day_display = (
-            weekday_en_to_label(language, due_day)
-            if frequency == "weekly" else due_day
-        )
-
         await update.message.reply_text(
-            tr(
-                update,
-                "scheme_created",
-                name=name,
-                amount=f"{amount:,.2f}",
-                frequency=frequency_label,
-                due_day=due_day_display,
-                count=number_created
-            ),
+            "🎉 *Contribution created successfully!*\n\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📝 {name}\n"
+            f"💵 ₦{amount:,.2f}\n"
+            f"🔄 {frequency.title()}\n"
+            f"📅 {due_day}\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"👥 Obligations created for "
+            f"*{number_created} member(s)*.",
             reply_markup=ReplyKeyboardRemove(),
             parse_mode="Markdown"
         )
@@ -3019,7 +2198,8 @@ async def save_contribution_scheme(
         )
 
         await update.message.reply_text(
-            tr(update, "scheme_save_error")
+            "Something went wrong while creating "
+            "the contribution."
         )
 
         return ORG_MENU
@@ -3053,7 +2233,7 @@ async def payment_admin_action(
     if not obligation:
 
         await query.message.reply_text(
-            tr(update, "payment_record_not_found")
+            "Payment record not found."
         )
 
         return
@@ -3072,13 +2252,11 @@ async def payment_admin_action(
     ):
 
         await query.message.reply_text(
-            tr(update, "verify_admin_only")
+            "❌ Only the organization administrator "
+            "can verify payments."
         )
 
         return
-
-    admin_language = get_user_language(update.effective_user.id)
-    member_language = get_user_language(obligation["telegram_id"])
 
     if action == "confirm":
 
@@ -3089,13 +2267,11 @@ async def payment_admin_action(
         if updated:
 
             await query.message.edit_text(
-                tr_lang(
-                    admin_language,
-                    "payment_confirmed_admin",
-                    name=obligation["full_name"],
-                    scheme=obligation["scheme_name"],
-                    amount=f"{obligation['amount']:,.2f}"
-                ),
+                "🟢 *Payment Confirmed*\n\n"
+                f"👤 {obligation['full_name']}\n"
+                f"📝 {obligation['scheme_name']}\n"
+                f"💵 ₦{obligation['amount']:,.2f}\n\n"
+                "The contribution has been recorded.",
                 parse_mode="Markdown"
             )
 
@@ -3104,11 +2280,13 @@ async def payment_admin_action(
 
                 await context.bot.send_message(
                     chat_id=obligation["telegram_id"],
-                    text=tr_lang(
-                        member_language,
-                        "payment_confirmed_member",
-                        amount=f"{obligation['amount']:,.2f}",
-                        scheme=obligation["scheme_name"]
+                    text=(
+                        "🟢 *Payment Confirmed!*\n\n"
+                        f"Your ₦{obligation['amount']:,.2f} "
+                        f"contribution for "
+                        f"*{obligation['scheme_name']}* "
+                        "has been confirmed.\n\n"
+                        "Thank you! 🙌"
                     ),
                     parse_mode="Markdown"
                 )
@@ -3118,12 +2296,6 @@ async def payment_admin_action(
                 print(
                     f"Notification error: {error}"
                 )
-
-        else:
-
-            await query.message.reply_text(
-                tr_lang(admin_language, "payment_already_processed")
-            )
 
     elif action == "reject":
 
@@ -3134,12 +2306,11 @@ async def payment_admin_action(
         if updated:
 
             await query.message.edit_text(
-                tr_lang(
-                    admin_language,
-                    "payment_rejected_admin",
-                    name=obligation["full_name"],
-                    scheme=obligation["scheme_name"]
-                ),
+                "❌ *Payment Rejected*\n\n"
+                f"👤 {obligation['full_name']}\n"
+                f"📝 {obligation['scheme_name']}\n\n"
+                "The payment has been returned to "
+                "Pending status.",
                 parse_mode="Markdown"
             )
 
@@ -3147,10 +2318,13 @@ async def payment_admin_action(
 
                 await context.bot.send_message(
                     chat_id=obligation["telegram_id"],
-                    text=tr_lang(
-                        member_language,
-                        "payment_rejected_member",
-                        scheme=obligation["scheme_name"]
+                    text=(
+                        "⚠️ *Payment Not Confirmed*\n\n"
+                        f"Your payment submission for "
+                        f"*{obligation['scheme_name']}* "
+                        "was not confirmed by the administrator.\n\n"
+                        "Please contact your organization "
+                        "administrator."
                     ),
                     parse_mode="Markdown"
                 )
@@ -3160,12 +2334,6 @@ async def payment_admin_action(
                 print(
                     f"Notification error: {error}"
                 )
-
-        else:
-
-            await query.message.reply_text(
-                tr_lang(admin_language, "payment_already_processed")
-            )
 
 
 # ============================================================
@@ -3232,19 +2400,25 @@ async def contribution_scheduler(
 
             try:
 
-                member_language = get_user_language(obligation["telegram_id"])
-
                 await context.bot.send_message(
 
                     chat_id=obligation[
                         "telegram_id"
                     ],
 
-                    text=tr_lang(
-                        member_language,
-                        "reminder_due_today",
-                        scheme=obligation["scheme_name"],
-                        amount=f"{obligation['amount']:,.2f}"
+                    text=(
+                        "🔔 *Contribution Due Today*\n\n"
+
+                        f"📝 "
+                        f"{obligation['scheme_name']}\n"
+
+                        f"💵 "
+                        f"₦{obligation['amount']:,.2f}\n"
+
+                        f"📅 Due today\n\n"
+
+                        "Please make your contribution "
+                        "and tap *I Paid* when you're done."
                     ),
 
                     parse_mode="Markdown"
@@ -3277,19 +2451,25 @@ async def contribution_scheduler(
 
             try:
 
-                member_language = get_user_language(obligation["telegram_id"])
-
                 await context.bot.send_message(
 
                     chat_id=obligation[
                         "telegram_id"
                     ],
 
-                    text=tr_lang(
-                        member_language,
-                        "reminder_due_tomorrow",
-                        scheme=obligation["scheme_name"],
-                        amount=f"{obligation['amount']:,.2f}"
+                    text=(
+                        "🔔 *Contribution Reminder*\n\n"
+
+                        f"📝 "
+                        f"{obligation['scheme_name']}\n"
+
+                        f"💵 "
+                        f"₦{obligation['amount']:,.2f}\n"
+
+                        f"📅 Due tomorrow\n\n"
+
+                        "Please remember to make "
+                        "your contribution."
                     ),
 
                     parse_mode="Markdown"
@@ -3324,20 +2504,26 @@ async def contribution_scheduler(
 
             try:
 
-                member_language = get_user_language(obligation["telegram_id"])
-
                 await context.bot.send_message(
 
                     chat_id=obligation[
                         "telegram_id"
                     ],
 
-                    text=tr_lang(
-                        member_language,
-                        "reminder_missed",
-                        scheme=obligation["scheme_name"],
-                        amount=f"{obligation['amount']:,.2f}",
-                        due_date=obligation["due_date"]
+                    text=(
+                        "🔴 *Contribution Missed*\n\n"
+
+                        f"📝 "
+                        f"{obligation['scheme_name']}\n"
+
+                        f"💵 "
+                        f"₦{obligation['amount']:,.2f}\n"
+
+                        f"📅 Due: "
+                        f"{obligation['due_date']}\n\n"
+
+                        "Your contribution has been "
+                        "marked as *Missed*."
                     ),
 
                     parse_mode="Markdown"
@@ -3373,7 +2559,8 @@ async def cancel(
     context.user_data.clear()
 
     await update.message.reply_text(
-        tr(update, "action_cancelled"),
+        "❌ Action cancelled.\n\n"
+        "Type /start to begin again.",
         reply_markup=ReplyKeyboardRemove()
     )
 
@@ -3451,6 +2638,13 @@ def main():
                 )
             ],
 
+            ORG_DESCRIPTION: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    create_organization_with_description
+                )
+            ],
+
             ORGANIZATION_SELECTION: [
                 MessageHandler(
                     filters.TEXT & ~filters.COMMAND,
@@ -3505,20 +2699,6 @@ def main():
                     filters.TEXT & ~filters.COMMAND,
                     get_payment_reference
                 )
-            ],
-
-            SETTINGS_MENU: [
-                MessageHandler(
-                    filters.TEXT & ~filters.COMMAND,
-                    settings_menu_action
-                )
-            ],
-
-            SETTINGS_RENAME: [
-                MessageHandler(
-                    filters.TEXT & ~filters.COMMAND,
-                    get_org_rename
-                )
             ]
         },
 
@@ -3548,6 +2728,20 @@ def main():
         CallbackQueryHandler(
             language_callback,
             pattern=r"^language:(en|yo|ig|ha)$"
+        )
+    )
+
+    application.add_handler(
+        CallbackQueryHandler(
+            invite_link_callback,
+            pattern=r"^orgjoin:"
+        )
+    )
+
+    application.add_handler(
+        CallbackQueryHandler(
+            invite_link_callback,
+            pattern=r"^orgjoin_cancel$"
         )
     )
 
@@ -3582,38 +2776,6 @@ def main():
         CallbackQueryHandler(
             payment_admin_action,
             pattern=r"^(confirm|reject):"
-        )
-    )
-
-    # --------------------------------------------------------
-    # ORGANIZATION SETTINGS
-    # --------------------------------------------------------
-
-    application.add_handler(
-        CallbackQueryHandler(
-            settings_regen_callback,
-            pattern=r"^settings_regen:"
-        )
-    )
-
-    application.add_handler(
-        CallbackQueryHandler(
-            scheme_toggle_callback,
-            pattern=r"^scheme_toggle:"
-        )
-    )
-
-    application.add_handler(
-        CallbackQueryHandler(
-            remove_member_callback,
-            pattern=r"^remove_member:"
-        )
-    )
-
-    application.add_handler(
-        CallbackQueryHandler(
-            delete_org_callback,
-            pattern=r"^(delete_org_confirm:|delete_org_cancel)"
         )
     )
 

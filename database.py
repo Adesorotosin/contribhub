@@ -33,6 +33,7 @@ def initialize_database():
         CREATE TABLE IF NOT EXISTS organizations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
+            description TEXT DEFAULT '',
             invite_code TEXT UNIQUE NOT NULL,
             created_by INTEGER,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -207,6 +208,13 @@ def migrate_database():
             ADD COLUMN created_by INTEGER
         """)
 
+    if "description" not in organization_columns:
+
+        cursor.execute("""
+            ALTER TABLE organizations
+            ADD COLUMN description TEXT DEFAULT ''
+        """)
+
     # --------------------------------------------------------
     # Contribution schemes
     # --------------------------------------------------------
@@ -309,7 +317,8 @@ def create_member(
 def create_organization(
     name,
     invite_code,
-    created_by
+    created_by,
+    description=""
 ):
 
     connection = get_connection()
@@ -318,12 +327,14 @@ def create_organization(
     cursor.execute("""
         INSERT INTO organizations (
             name,
+            description,
             invite_code,
             created_by
         )
-        VALUES (?, ?, ?)
+        VALUES (?, ?, ?, ?)
     """, (
         name,
+        description,
         invite_code,
         created_by
     ))
@@ -375,6 +386,88 @@ def get_organization_by_id(
     connection.close()
 
     return organization
+
+
+
+def rename_organization(
+    organization_id,
+    name
+):
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    cursor.execute("""
+        UPDATE organizations
+        SET name = ?
+        WHERE id = ?
+    """, (name, organization_id))
+
+    connection.commit()
+    connection.close()
+
+
+def regenerate_organization_invite_code(
+    organization_id,
+    invite_code
+):
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    cursor.execute("""
+        UPDATE organizations
+        SET invite_code = ?
+        WHERE id = ?
+    """, (invite_code, organization_id))
+
+    connection.commit()
+    connection.close()
+
+
+def remove_member_from_organization(
+    organization_id,
+    member_id
+):
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    # Remove this member's outstanding obligations for this organization.
+    # Paid contribution history is retained.
+    cursor.execute("""
+        DELETE FROM contribution_obligations
+        WHERE member_id = ?
+          AND scheme_id IN (
+              SELECT id
+              FROM contribution_schemes
+              WHERE organization_id = ?
+          )
+          AND status != 'paid'
+    """, (member_id, organization_id))
+
+    cursor.execute("""
+        DELETE FROM organization_members
+        WHERE organization_id = ?
+          AND member_id = ?
+    """, (organization_id, member_id))
+
+    connection.commit()
+    connection.close()
+
+
+def delete_organization(
+    organization_id
+):
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    # Foreign keys are enabled, so deleting the organization cascades to
+    # memberships, schemes, obligations and contribution records.
+    cursor.execute("""
+        DELETE FROM organizations
+        WHERE id = ?
+    """, (organization_id,))
+
+    connection.commit()
+    connection.close()
 
 
 # ============================================================
@@ -571,6 +664,23 @@ def get_scheme_by_id(
     connection.close()
 
     return scheme
+
+
+
+def deactivate_contribution_scheme(
+    scheme_id
+):
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    cursor.execute("""
+        UPDATE contribution_schemes
+        SET active = 0
+        WHERE id = ?
+    """, (scheme_id,))
+
+    connection.commit()
+    connection.close()
 
 
 # ============================================================
@@ -1617,195 +1727,6 @@ def mark_due_obligations_as_missed():
     """, (
         today,
     ))
-
-    updated = cursor.rowcount
-
-    connection.commit()
-    connection.close()
-
-    return updated
-
-
-# ============================================================
-# ORGANIZATION SETTINGS
-# ============================================================
-
-def rename_organization(
-    organization_id,
-    new_name
-):
-
-    connection = get_connection()
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        UPDATE organizations
-
-        SET name = ?
-
-        WHERE id = ?
-    """, (
-        new_name,
-        organization_id
-    ))
-
-    updated = cursor.rowcount
-
-    connection.commit()
-    connection.close()
-
-    return updated
-
-
-def update_invite_code(
-    organization_id,
-    new_invite_code
-):
-
-    connection = get_connection()
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        UPDATE organizations
-
-        SET invite_code = ?
-
-        WHERE id = ?
-    """, (
-        new_invite_code,
-        organization_id
-    ))
-
-    updated = cursor.rowcount
-
-    connection.commit()
-    connection.close()
-
-    return updated
-
-
-def get_organization_schemes_all(
-    organization_id
-):
-
-    """
-    Like get_contribution_schemes, but includes inactive
-    schemes too — used for the settings management screen
-    where an admin needs to see and toggle everything.
-    """
-
-    connection = get_connection()
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        SELECT *
-        FROM contribution_schemes
-
-        WHERE organization_id = ?
-
-        ORDER BY id DESC
-    """, (organization_id,))
-
-    schemes = cursor.fetchall()
-
-    connection.close()
-
-    return schemes
-
-
-def toggle_scheme_active(
-    scheme_id
-):
-
-    """
-    Flips a scheme's active flag and returns the new value
-    (1 or 0), or None if the scheme doesn't exist.
-    """
-
-    connection = get_connection()
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        SELECT active
-        FROM contribution_schemes
-        WHERE id = ?
-    """, (scheme_id,))
-
-    row = cursor.fetchone()
-
-    if not row:
-
-        connection.close()
-        return None
-
-    new_active = 0 if row["active"] else 1
-
-    cursor.execute("""
-        UPDATE contribution_schemes
-
-        SET active = ?
-
-        WHERE id = ?
-    """, (
-        new_active,
-        scheme_id
-    ))
-
-    connection.commit()
-    connection.close()
-
-    return new_active
-
-
-def remove_member_from_organization(
-    organization_id,
-    member_id
-):
-
-    connection = get_connection()
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        DELETE FROM organization_members
-
-        WHERE organization_id = ?
-
-        AND member_id = ?
-    """, (
-        organization_id,
-        member_id
-    ))
-
-    updated = cursor.rowcount
-
-    connection.commit()
-    connection.close()
-
-    return updated
-
-
-def delete_organization(
-    organization_id
-):
-
-    """
-    Deletes an organization outright. Foreign keys are
-    declared ON DELETE CASCADE for organization_members,
-    contribution_schemes (and, from there, contribution_
-    obligations and contributions), so this cleans up
-    everything that hangs off the organization. Members
-    themselves are untouched — they may belong to other
-    organizations.
-    """
-
-    connection = get_connection()
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        DELETE FROM organizations
-
-        WHERE id = ?
-    """, (organization_id,))
 
     updated = cursor.rowcount
 
